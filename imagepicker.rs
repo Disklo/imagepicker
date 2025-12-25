@@ -1,0 +1,1054 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::num::NonZeroU32;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::SystemTime;
+
+use winit::{
+    event::{Event, WindowEvent, KeyEvent},
+    event_loop::{ControlFlow, EventLoopBuilder},
+    window::WindowBuilder,
+    keyboard::{KeyCode, PhysicalKey},
+    platform::wayland::WindowBuilderExtWayland,
+};
+use softbuffer::{Context, Surface};
+use image::GenericImageView;
+use image::imageops::FilterType;
+
+
+const PADDING: u32 = 10;
+
+#[derive(Debug, Clone, Copy)]
+enum UserEvent {
+    ThumbnailLoaded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Action {
+    Quit,
+    Select,
+    Left,
+    Right,
+    Up,
+    Down,
+    Top,
+    Bottom,
+}
+
+#[derive(Debug, Clone)]
+struct Config {
+    bg_color: u32,
+    img_border_color: u32,
+    unselected_img_border_color: u32,
+    thumb_width: u32,
+    thumb_height: u32,
+    max_crop_width: u32,
+    max_crop_height: u32,
+    window_width: u32,
+    window_height: u32,
+    filter_type: FilterType,
+    border_width: u32,
+    scrollbar_width: u32,
+    scrollbar_thumb_color: u32,
+    cache_thumbnails: bool,
+    recursive: bool,
+    crop_thumbnails: bool,
+    sort_order: String,
+    sort_direction: String,
+    key_map: std::collections::HashMap<KeyCode, Action>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        const THUMB_SIZE: u32 = 150;
+        const THUMB_HEIGHT: u32 = 112;
+        const MAX_CROP_WIDTH: u32 = 1650;
+        const MAX_CROP_HEIGHT: u32 = 1232;
+
+        let mut key_map = std::collections::HashMap::new();
+        key_map.insert(KeyCode::Escape, Action::Quit);
+        key_map.insert(KeyCode::Enter, Action::Select);
+        key_map.insert(KeyCode::ArrowLeft, Action::Left);
+        key_map.insert(KeyCode::KeyH, Action::Left);
+        key_map.insert(KeyCode::ArrowRight, Action::Right);
+        key_map.insert(KeyCode::KeyL, Action::Right);
+        key_map.insert(KeyCode::ArrowUp, Action::Up);
+        key_map.insert(KeyCode::KeyK, Action::Up);
+        key_map.insert(KeyCode::ArrowDown, Action::Down);
+        key_map.insert(KeyCode::KeyJ, Action::Down);
+        key_map.insert(KeyCode::Home, Action::Top);
+        key_map.insert(KeyCode::KeyG, Action::Bottom);
+        key_map.insert(KeyCode::End, Action::Bottom);
+
+        Self {
+            bg_color: 0x3C3836E6,
+            img_border_color: 0xFFC300FF,
+            unselected_img_border_color: 0x00000000,
+            thumb_width: THUMB_SIZE,
+            thumb_height: THUMB_HEIGHT,
+            max_crop_width: MAX_CROP_WIDTH,
+            max_crop_height: MAX_CROP_HEIGHT,
+            window_width: 1740,
+            window_height: 1000,
+            filter_type: FilterType::Lanczos3,
+            border_width: 2,
+            scrollbar_width: 10,
+            scrollbar_thumb_color: 0xBDAE93FF,
+            cache_thumbnails: true,
+            recursive: false,
+            crop_thumbnails: true,
+            sort_order: "modified".to_string(),
+            sort_direction: "asc".to_string(),
+            key_map,
+        }
+    }
+}
+
+fn parse_hex_color(hex: &str) -> Option<u32> {
+    if hex.len() != 8 {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok().map(|c| {
+
+        let rr = (c >> 24) & 0xFF;
+        let gg = (c >> 16) & 0xFF;
+        let bb = (c >> 8) & 0xFF;
+        let aa = c & 0xFF;
+        (aa << 24) | (rr << 16) | (gg << 8) | bb
+    })
+}
+
+fn parse_key_code(s: &str) -> Option<KeyCode> {
+    match s.to_lowercase().as_str() {
+        "esc" | "escape" => Some(KeyCode::Escape),
+        "enter" | "return" => Some(KeyCode::Enter),
+        "left" | "arrowleft" => Some(KeyCode::ArrowLeft),
+        "right" | "arrowright" => Some(KeyCode::ArrowRight),
+        "up" | "arrowup" => Some(KeyCode::ArrowUp),
+        "down" | "arrowdown" => Some(KeyCode::ArrowDown),
+        "home" => Some(KeyCode::Home),
+        "end" => Some(KeyCode::End),
+        "space" => Some(KeyCode::Space),
+        "backspace" => Some(KeyCode::Backspace),
+        "tab" => Some(KeyCode::Tab),
+
+        s if s.len() == 1 => {
+             let c = s.chars().next().unwrap();
+             match c {
+                 'a' => Some(KeyCode::KeyA),
+                 'b' => Some(KeyCode::KeyB),
+                 'c' => Some(KeyCode::KeyC),
+                 'd' => Some(KeyCode::KeyD),
+                 'e' => Some(KeyCode::KeyE),
+                 'f' => Some(KeyCode::KeyF),
+                 'g' => Some(KeyCode::KeyG),
+                 'h' => Some(KeyCode::KeyH),
+                 'i' => Some(KeyCode::KeyI),
+                 'j' => Some(KeyCode::KeyJ),
+                 'k' => Some(KeyCode::KeyK),
+                 'l' => Some(KeyCode::KeyL),
+                 'm' => Some(KeyCode::KeyM),
+                 'n' => Some(KeyCode::KeyN),
+                 'o' => Some(KeyCode::KeyO),
+                 'p' => Some(KeyCode::KeyP),
+                 'q' => Some(KeyCode::KeyQ),
+                 'r' => Some(KeyCode::KeyR),
+                 's' => Some(KeyCode::KeyS),
+                 't' => Some(KeyCode::KeyT),
+                 'u' => Some(KeyCode::KeyU),
+                 'v' => Some(KeyCode::KeyV),
+                 'w' => Some(KeyCode::KeyW),
+                 'x' => Some(KeyCode::KeyX),
+                 'y' => Some(KeyCode::KeyY),
+                 'z' => Some(KeyCode::KeyZ),
+                 '0' => Some(KeyCode::Digit0),
+                 '1' => Some(KeyCode::Digit1),
+                 '2' => Some(KeyCode::Digit2),
+                 '3' => Some(KeyCode::Digit3),
+                 '4' => Some(KeyCode::Digit4),
+                 '5' => Some(KeyCode::Digit5),
+                 '6' => Some(KeyCode::Digit6),
+                 '7' => Some(KeyCode::Digit7),
+                 '8' => Some(KeyCode::Digit8),
+                 '9' => Some(KeyCode::Digit9),
+                 _ => None,
+             }
+        }
+        _ => None,
+    }
+}
+
+fn get_config_path() -> Option<PathBuf> {
+    if let Some(home) = env::var_os("HOME") {
+        Some(Path::new(&home).join(".config/imagepicker/imagepicker.conf"))
+    } else {
+        None
+    }
+}
+
+fn write_default_config() {
+    if let Some(config_path) = get_config_path() {
+        if let Some(parent) = config_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+
+        let default_conf = r#"# ImagePicker Configuration
+# Colors in RRGGBBAA format
+
+# Background color
+bg_color = 3C3836E6
+
+# Border color for selected image
+img_border_color = FFC300FF
+
+# Border color for unselected images (transparent by default)
+unselected_img_border_color = 00000000
+
+# Thumbnail dimensions
+thumb_width = 150
+thumb_height = 112
+
+# Maximum size to scale image down to before cropping for thumbnail
+# Larger values = better quality but slower loading
+max_crop_width = 1650
+max_crop_height = 1232
+
+# Window dimensions
+window_width = 1740
+window_height = 1000
+
+# Scaling filter: nearest, triangle, catmullrom, gaussian, lanczos3
+filter_type = lanczos3
+
+# UI dimensions
+border_width = 2
+scrollbar_width = 10
+scrollbar_thumb_color = BDAE93FF
+
+# Caching
+cache_thumbnails = true
+
+# Features
+recursive = false
+crop_thumbnails = true
+# Sort order: name, modified, created
+sort_order = modified
+# Sort direction: asc, desc
+sort_direction = asc
+
+# Keybindings
+# Format: key_action = key1, key2, ...
+key_quit = Escape, q
+key_select = Enter
+key_left = ArrowLeft, h
+key_right = ArrowRight, l
+key_up = ArrowUp, k
+key_down = ArrowDown, j
+key_top = Home
+key_bottom = End, g
+"#;
+        if let Err(e) = fs::write(&config_path, default_conf) {
+            eprintln!("Failed to write config file to {}: {}", config_path.display(), e);
+        } else {
+            println!("Created default configuration at {}", config_path.display());
+        }
+    } else {
+        eprintln!("Could not determine config path (HOME not set)");
+    }
+}
+
+fn load_config() -> Config {
+    let mut config = Config::default();
+    
+    if let Some(config_path) = get_config_path() {
+        if !config_path.exists() {
+            write_default_config();
+        }
+        
+        if let Ok(content) = fs::read_to_string(config_path) {
+            for line in content.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                
+                if let Some((key, value)) = line.split_once('=') {
+                    let key = key.trim();
+                    let value = value.trim();
+                    
+                    match key {
+                        "bg_color" => {
+                            if let Some(color) = parse_hex_color(value) {
+                                config.bg_color = color;
+                            }
+                        }
+                        "img_border_color" => {
+                            if let Some(color) = parse_hex_color(value) {
+                                config.img_border_color = color;
+                            }
+                        }
+                        "unselected_img_border_color" => {
+                            if let Some(color) = parse_hex_color(value) {
+                                config.unselected_img_border_color = color;
+                            }
+                        }
+                        "thumb_width" => {
+                            if let Ok(width) = value.parse() {
+                                config.thumb_width = width;
+                            }
+                        }
+                        "thumb_height" => {
+                            if let Ok(height) = value.parse() {
+                                config.thumb_height = height;
+                            }
+                        }
+                        "max_crop_width" => {
+                            if let Ok(width) = value.parse() {
+                                config.max_crop_width = width;
+                            }
+                        }
+                        "max_crop_height" => {
+                            if let Ok(height) = value.parse() {
+                                config.max_crop_height = height;
+                            }
+                        }
+                        "window_width" => {
+                            if let Ok(width) = value.parse() {
+                                config.window_width = width;
+                            }
+                        }
+                        "window_height" => {
+                            if let Ok(height) = value.parse() {
+                                config.window_height = height;
+                            }
+                        }
+                        "filter_type" => {
+                            config.filter_type = match value.to_lowercase().as_str() {
+                                "nearest" => FilterType::Nearest,
+                                "triangle" => FilterType::Triangle,
+                                "catmullrom" => FilterType::CatmullRom,
+                                "gaussian" => FilterType::Gaussian,
+                                "lanczos3" => FilterType::Lanczos3,
+                                _ => config.filter_type,
+                            };
+                        }
+                        "border_width" => {
+                            if let Ok(width) = value.parse() {
+                                config.border_width = width;
+                            }
+                        }
+                        "scrollbar_width" => {
+                            if let Ok(width) = value.parse() {
+                                config.scrollbar_width = width;
+                            }
+                        }
+                        "scrollbar_thumb_color" => {
+                            if let Some(color) = parse_hex_color(value) {
+                                config.scrollbar_thumb_color = color;
+                            }
+                        }
+                        "cache_thumbnails" => {
+                            config.cache_thumbnails = value.parse().unwrap_or(false);
+                        }
+                        "recursive" => {
+                            config.recursive = value.parse().unwrap_or(false);
+                        }
+                        "crop_thumbnails" => {
+                            config.crop_thumbnails = value.parse().unwrap_or(true);
+                        }
+                        "sort_order" => {
+                            config.sort_order = value.to_string();
+                        }
+                        "sort_direction" => {
+                            config.sort_direction = value.to_lowercase();
+                        }
+                        k if k.starts_with("key_") => {
+                            let action = match k {
+                                "key_quit" => Some(Action::Quit),
+                                "key_select" => Some(Action::Select),
+                                "key_left" => Some(Action::Left),
+                                "key_right" => Some(Action::Right),
+                                "key_up" => Some(Action::Up),
+                                "key_down" => Some(Action::Down),
+                                "key_top" => Some(Action::Top),
+                                "key_bottom" => Some(Action::Bottom),
+                                _ => None,
+                            };
+                            
+                            if let Some(act) = action {
+
+                                config.key_map.retain(|_, v| *v != act);
+                                
+                                for part in value.split(',') {
+                                    let part = part.trim();
+                                    if let Some(code) = parse_key_code(part) {
+                                        config.key_map.insert(code, act);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    
+    config
+}
+
+struct ImageEntry {
+    path: PathBuf,
+    thumbnail: Option<Vec<u32>>,
+}
+
+fn fnv1a(data: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in data {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn filter_type_str(filter_type: FilterType) -> &'static str {
+    match filter_type {
+        FilterType::Nearest => "nearest",
+        FilterType::Triangle => "triangle",
+        FilterType::CatmullRom => "catmullrom",
+        FilterType::Gaussian => "gaussian",
+        FilterType::Lanczos3 => "lanczos3",
+    }
+}
+
+fn load_thumbnail(path: &Path, config: &Config) -> Option<Vec<u32>> {
+    let metadata = fs::metadata(path).ok()?;
+    let mtime = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH)
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let size = metadata.len();
+
+    if config.cache_thumbnails {
+        let cache_dir = if let Ok(xdg_cache) = env::var("XDG_CACHE_HOME") {
+            PathBuf::from(xdg_cache).join("imagepicker")
+        } else if let Some(home) = env::var_os("HOME") {
+            Path::new(&home).join(".cache/imagepicker")
+        } else {
+             return generate_thumbnail(path, config);
+        };
+        
+        let _ = fs::create_dir_all(&cache_dir);
+        
+        let filter_str = filter_type_str(config.filter_type);
+        
+
+
+        let mut hasher_input = Vec::new();
+        hasher_input.extend_from_slice(path.to_string_lossy().as_bytes());
+        hasher_input.extend_from_slice(&mtime.to_le_bytes());
+        hasher_input.extend_from_slice(&size.to_le_bytes());
+        
+        let config_str = format!("{}_{}_{}_{}_{}_{}", config.thumb_width, config.thumb_height, config.max_crop_width, config.max_crop_height, filter_str, config.crop_thumbnails);
+        hasher_input.extend_from_slice(config_str.as_bytes());
+        
+        let hash = fnv1a(&hasher_input);
+        let cache_filename = format!("{:x}.bin", hash);
+        let cache_path = cache_dir.join(cache_filename);
+        
+        if cache_path.exists() {
+             if let Ok(data) = fs::read(&cache_path) {
+                if data.len() == (config.thumb_width as usize * config.thumb_height as usize * 4) {
+                    let mut pixels = Vec::with_capacity(data.len() / 4);
+                    for chunk in data.chunks(4) {
+                        if chunk.len() == 4 {
+                            let p = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                            pixels.push(p);
+                        } else {
+                            break;
+                        }
+                    }
+                    if pixels.len() == (config.thumb_width * config.thumb_height) as usize {
+                        return Some(pixels);
+                    }
+                }
+            }
+        }
+            
+
+        if let Some(pixels) = generate_thumbnail(path, config) {
+            let mut data = Vec::with_capacity(pixels.len() * 4);
+            for &p in &pixels {
+                data.extend_from_slice(&p.to_le_bytes());
+            }
+            let _ = fs::write(&cache_path, data);
+            return Some(pixels);
+        }
+    } else {
+        return generate_thumbnail(path, config);
+    }
+    
+    None
+}
+
+fn generate_thumbnail(path: &Path, config: &Config) -> Option<Vec<u32>> {
+
+    let file = std::fs::File::open(path).ok()?;
+    let reader = std::io::BufReader::new(file);
+    let img = image::load(reader, image::ImageFormat::from_path(path).ok()?).ok()?;
+    let (img_width, img_height) = img.dimensions();
+    
+    let thumb = if config.crop_thumbnails {
+        let target_ratio = config.thumb_width as f32 / config.thumb_height as f32;
+        let img_ratio = img_width as f32 / img_height as f32;
+        
+
+        let (crop_width, crop_height) = if img_ratio > target_ratio {
+
+            let crop_height = img_height.min(config.max_crop_height);
+            let crop_width = (crop_height as f32 * target_ratio).round() as u32;
+            (crop_width.min(img_width), crop_height)
+        } else {
+
+            let crop_width = img_width.min(config.max_crop_width);
+            let crop_height = (crop_width as f32 / target_ratio).round() as u32;
+            (crop_width, crop_height.min(img_height))
+        };
+        
+
+        let x = (img_width.saturating_sub(crop_width)) / 2;
+        let y = (img_height.saturating_sub(crop_height)) / 2;
+        
+        let cropped = image::imageops::crop_imm(&img, x, y, crop_width, crop_height).to_image();
+        
+
+        image::imageops::resize(
+            &cropped,
+            config.thumb_width,
+            config.thumb_height,
+            config.filter_type
+        )
+    } else {
+
+        let thumb = image::imageops::resize(
+            &img,
+            config.thumb_width,
+            config.thumb_height,
+            config.filter_type
+        );
+        
+        let (tw, th) = thumb.dimensions();
+        if tw != config.thumb_width || th != config.thumb_height {
+             let mut bg = image::ImageBuffer::from_pixel(config.thumb_width, config.thumb_height, image::Rgba([0, 0, 0, 0]));
+             let x = (config.thumb_width - tw) / 2;
+             let y = (config.thumb_height - th) / 2;
+             image::imageops::overlay(&mut bg, &thumb, x as i64, y as i64);
+             bg
+        } else {
+            thumb
+        }
+    };
+    
+
+    let pixels: Vec<u32> = thumb.pixels()
+        .map(|pixel| {
+            ((pixel[3] as u32) << 24)
+                | ((pixel[0] as u32) << 16)
+                | ((pixel[1] as u32) << 8)
+                | (pixel[2] as u32)
+        })
+        .collect();
+    
+    Some(pixels)
+}
+
+fn collect_image_paths(folder: &Path, config: &Config) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut dirs_to_visit = vec![folder.to_path_buf()];
+
+    while let Some(current_dir) = dirs_to_visit.pop() {
+        if let Ok(entries) = fs::read_dir(&current_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    if let Some(ext) = path.extension() {
+                        let ext = ext.to_string_lossy().to_lowercase();
+                        if matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp") {
+                            paths.push(path);
+                        }
+                    }
+                } else if config.recursive && path.is_dir() {
+                    dirs_to_visit.push(path);
+                }
+            }
+        }
+    }
+
+    let asc = config.sort_direction != "desc";
+
+    match config.sort_order.as_str() {
+        "modified" => {
+            paths.sort_by(|a, b| {
+                let time_a = fs::metadata(a).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+                let time_b = fs::metadata(b).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+                if asc { time_a.cmp(&time_b) } else { time_b.cmp(&time_a) }
+            });
+        }
+        "created" => {
+            paths.sort_by(|a, b| {
+                let time_a = fs::metadata(a).and_then(|m| m.created()).unwrap_or(SystemTime::UNIX_EPOCH);
+                let time_b = fs::metadata(b).and_then(|m| m.created()).unwrap_or(SystemTime::UNIX_EPOCH);
+                if asc { time_a.cmp(&time_b) } else { time_b.cmp(&time_a) }
+            });
+        }
+        _ => {
+
+            paths.sort();
+            if !asc {
+                paths.reverse();
+            }
+        }
+    }
+    
+    paths
+}
+
+fn alpha_blend(over: u32, under: u32) -> u32 {
+    let over_a = (over >> 24) & 0xff;
+    
+
+    if over_a == 255 { return over; } 
+    if over_a == 0 { return under; }
+
+    let under_a = (under >> 24) & 0xff;
+    if under_a == 0 { return over; }
+
+    let over_r = (over >> 16) & 0xff;
+    let over_g = (over >> 8) & 0xff;
+    let over_b = over & 0xff;
+
+    let under_r = (under >> 16) & 0xff;
+    let under_g = (under >> 8) & 0xff;
+    let under_b = under & 0xff;
+
+
+    let over_a_norm = over_a;
+    let under_a_norm = under_a;
+    let inv_over_a = 255 - over_a_norm;
+
+
+    let out_a = over_a_norm + ((under_a_norm * inv_over_a) / 255);
+    
+    if out_a == 0 { return 0; }
+
+
+
+
+
+    
+
+    let out_r = (over_r * over_a_norm + (under_r * under_a_norm * inv_over_a) / 255) / out_a;
+    let out_g = (over_g * over_a_norm + (under_g * under_a_norm * inv_over_a) / 255) / out_a;
+    let out_b = (over_b * over_a_norm + (under_b * under_a_norm * inv_over_a) / 255) / out_a;
+
+    (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b
+}
+
+fn draw_frame(buffer: &mut [u32], width: u32, height: u32, images: &[ImageEntry], selected: usize, config: &Config, scroll_offset_y: i32, cols: usize) {
+
+    buffer.fill(config.bg_color);
+    
+    let rows = (images.len() + cols - 1) / cols;
+
+    let item_full_height = config.thumb_height + PADDING;
+    let total_content_height = (rows as u32) * item_full_height + PADDING;
+
+    let effective_window_height_for_content = height.saturating_sub(2 * PADDING);
+    let max_scroll = (total_content_height as i32).saturating_sub(effective_window_height_for_content as i32).max(0);
+
+    let available_width = if max_scroll > 0 { width.saturating_sub(config.scrollbar_width) } else { width };
+
+    let horizontal_gap = (available_width - (cols as u32 * config.thumb_width)) / ((cols + 1) as u32);
+    let inter_horizontal_gap = horizontal_gap;
+
+    let total_grid_width = (cols as u32) * config.thumb_width + ((cols as u32).saturating_sub(1)) * inter_horizontal_gap;
+
+    let content_left = ((available_width.saturating_sub(total_grid_width)) / 2) as i32;
+    let content_top = PADDING as i32;
+    let content_right = content_left + total_grid_width as i32;
+    let content_bottom = height as i32 - PADDING as i32;
+
+    for (idx, img_entry) in images.iter().enumerate() {
+        let col = idx % cols;
+        let row = idx / cols;
+
+        let img_relative_x = col as i32 * (config.thumb_width as i32 + inter_horizontal_gap as i32);
+        let img_relative_y = row as i32 * (config.thumb_height as i32 + PADDING as i32) - scroll_offset_y;
+
+        let img_drawing_x = content_left + img_relative_x;
+        let img_drawing_y = content_top + img_relative_y;
+
+
+        if img_drawing_x + config.thumb_width as i32 <= content_left || img_drawing_x >= content_right ||
+           img_drawing_y + config.thumb_height as i32 <= content_top || img_drawing_y >= content_bottom {
+            continue;
+        }
+
+
+
+        let clip_thumb_x1 = 0.max(content_left - img_drawing_x);
+        let clip_thumb_y1 = 0.max(content_top - img_drawing_y);
+        let clip_thumb_x2 = (config.thumb_width as i32).min(content_right - img_drawing_x);
+        let clip_thumb_y2 = (config.thumb_height as i32).min(content_bottom - img_drawing_y);
+
+
+        let screen_draw_start_x = img_drawing_x.max(content_left) as u32;
+        let screen_draw_start_y = img_drawing_y.max(content_top) as u32;
+
+
+        let border_color = if idx == selected {
+            config.img_border_color
+        } else {
+            config.unselected_img_border_color
+        };
+
+
+        if (border_color >> 24) & 0xFF > 0 {
+            let border_full_pixel_width = config.thumb_width + 2 * config.border_width;
+            let border_full_pixel_height = config.thumb_height + 2 * config.border_width;
+
+            let border_draw_top_left_x = img_drawing_x - config.border_width as i32;
+            let border_draw_top_left_y = img_drawing_y - config.border_width as i32;
+
+
+            let border_clip_x1 = border_draw_top_left_x.max(0);
+            let border_clip_y1 = border_draw_top_left_y.max(0);
+            let border_clip_x2 = (border_draw_top_left_x + border_full_pixel_width as i32).min(width as i32);
+            let border_clip_y2 = (border_draw_top_left_y + border_full_pixel_height as i32).min(height as i32);
+
+            for by_screen in border_clip_y1..border_clip_y2 {
+                for bx_screen in border_clip_x1..border_clip_x2 {
+                    let is_horizontal_border = bx_screen < img_drawing_x || bx_screen >= img_drawing_x + config.thumb_width as i32;
+                    let is_vertical_border = by_screen < img_drawing_y || by_screen >= img_drawing_y + config.thumb_height as i32;
+
+                    if is_horizontal_border || is_vertical_border {
+                        let idx_buffer = (by_screen as u32 * width + bx_screen as u32) as usize;
+                        buffer[idx_buffer] = alpha_blend(border_color, buffer[idx_buffer]);
+                    }
+                }
+            }
+        }
+
+
+        if let Some(thumbnail) = &img_entry.thumbnail {
+            if clip_thumb_x1 < clip_thumb_x2 && clip_thumb_y1 < clip_thumb_y2 {
+                for ty_src in clip_thumb_y1..clip_thumb_y2 {
+                    for tx_src in clip_thumb_x1..clip_thumb_x2 {
+                        let screen_x = screen_draw_start_x + (tx_src - clip_thumb_x1) as u32;
+                        let screen_y = screen_draw_start_y + (ty_src - clip_thumb_y1) as u32;
+
+                        let pixel = thumbnail[((ty_src as u32) * config.thumb_width + (tx_src as u32)) as usize];
+                        let idx_buffer = (screen_y * width + screen_x) as usize;
+                        buffer[idx_buffer] = alpha_blend(pixel, buffer[idx_buffer]);
+                    }
+                }
+            }
+        } else {
+
+            if clip_thumb_x1 < clip_thumb_x2 && clip_thumb_y1 < clip_thumb_y2 {
+                let placeholder_color = 0xFF333333;
+                for ty_src in clip_thumb_y1..clip_thumb_y2 {
+                    for tx_src in clip_thumb_x1..clip_thumb_x2 {
+                        let screen_x = screen_draw_start_x + (tx_src - clip_thumb_x1) as u32;
+                        let screen_y = screen_draw_start_y + (ty_src - clip_thumb_y1) as u32;
+
+                        let idx_buffer = (screen_y * width + screen_x) as usize;
+                        buffer[idx_buffer] = alpha_blend(placeholder_color, buffer[idx_buffer]);
+                    }
+                }
+            }
+        }
+    }
+
+
+    if max_scroll > 0 {
+        let track_y = PADDING;
+        let track_height = effective_window_height_for_content;
+        let track_x = width - config.scrollbar_width;
+
+        let mut thumb_height = ((effective_window_height_for_content as f64 / total_content_height as f64) * track_height as f64) as u32;
+        thumb_height = thumb_height.max(10);
+
+        let thumb_y = track_y + ((scroll_offset_y as f64 / max_scroll as f64) * (track_height - thumb_height) as f64) as u32;
+
+        for y in thumb_y..(thumb_y + thumb_height).min(height) {
+            for x in track_x..width {
+                let idx = (y * width + x) as usize;
+                buffer[idx] = alpha_blend(config.scrollbar_thumb_color, buffer[idx]);
+            }
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    
+    if args.contains(&"--mkconfig".to_string()) {
+        write_default_config();
+        std::process::exit(0);
+    }
+
+    if args.len() != 2 {
+        eprintln!("Usage: {} <folder_path>", args[0]);
+        eprintln!("       {} --mkconfig", args[0]);
+        std::process::exit(1);
+    }
+    
+    let folder = Path::new(&args[1]);
+    if !folder.is_dir() {
+        eprintln!("Error: {} is not a directory", folder.display());
+        std::process::exit(1);
+    }
+    
+    let config = load_config();
+    let config_clone = config.clone();
+    
+
+    let image_paths = collect_image_paths(folder, &config);
+    if image_paths.is_empty() {
+        eprintln!("No images found in {}", folder.display());
+        std::process::exit(1);
+    }
+    
+
+    let images = Arc::new(Mutex::new(
+        image_paths.iter().map(|path| ImageEntry {
+            path: path.clone(),
+            thumbnail: None,
+        }).collect::<Vec<_>>()
+    ));
+    
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event()
+        .build()
+        .unwrap();
+    let event_loop_proxy = event_loop.create_proxy();
+    
+    let window = std::rc::Rc::new(WindowBuilder::new()
+        .with_title("Image Picker")
+        .with_inner_size(winit::dpi::PhysicalSize::new(config.window_width, config.window_height))
+        .with_decorations(false)
+        .with_resizable(false)
+        .with_name("image_picker", "image_picker")
+        .build(&event_loop)
+        .unwrap());
+    
+
+    if let Some(monitor) = window.current_monitor() {
+        let screen_size = monitor.size();
+        let window_size = window.outer_size();
+        let x = (screen_size.width.saturating_sub(window_size.width)) / 2;
+        let y = (screen_size.height.saturating_sub(window_size.height)) / 2;
+        window.set_outer_position(winit::dpi::PhysicalPosition::new(x as i32, y as i32));
+    }
+    
+
+    let window_width = window.inner_size().width;
+    let window_height = window.inner_size().height;
+    let min_gap = PADDING;
+    let col_increment = config.thumb_width + min_gap;
+    let cols_no_sb = ((window_width.saturating_sub(min_gap) / col_increment) as usize).max(1);
+    let rows_no_sb = (image_paths.len() + cols_no_sb - 1) / cols_no_sb;
+    let item_full_height = config.thumb_height + PADDING;
+    let total_content_height_no_sb = (rows_no_sb as u32) * item_full_height + PADDING;
+    let effective_height = window_height.saturating_sub(2 * PADDING);
+    let sb_needed = total_content_height_no_sb > effective_height;
+    let avail_width = if sb_needed { window_width.saturating_sub(config.scrollbar_width) } else { window_width };
+    let cols = ((avail_width.saturating_sub(min_gap) / col_increment) as usize).max(1);
+    
+
+    let images_clone = images.clone();
+    let num_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8);
+    
+    thread::spawn(move || {
+        let config_clone = config_clone.clone();
+        let paths: Vec<PathBuf> = {
+            let imgs = images_clone.lock().unwrap();
+            imgs.iter().map(|e| e.path.clone()).collect()
+        };
+        
+        let chunk_size = (paths.len() + num_threads - 1) / num_threads;
+        let handles: Vec<_> = paths
+            .chunks(chunk_size)
+            .enumerate()
+            .map(|(chunk_idx, chunk)| {
+                let chunk = chunk.to_vec();
+                let images_clone = images_clone.clone();
+                let event_loop_proxy = event_loop_proxy.clone();
+                let base_idx = chunk_idx * chunk_size;
+                let config_clone = config_clone.clone();
+                
+                thread::spawn(move || {
+                    for (i, path) in chunk.iter().enumerate() {
+                        if let Some(thumbnail) = load_thumbnail(path, &config_clone) {
+                            {
+                                let mut imgs = images_clone.lock().unwrap();
+                                imgs[base_idx + i].thumbnail = Some(thumbnail);
+                            }
+                            let _ = event_loop_proxy.send_event(UserEvent::ThumbnailLoaded);
+                        }
+                    }
+                })
+            })
+            .collect();
+        
+
+        for handle in handles {
+            let _ = handle.join();
+        }
+    });
+    
+    let context = Context::new(window.as_ref()).unwrap();
+    let mut surface = Surface::new(&context, window.as_ref()).unwrap();
+    
+    let mut selected = 0;
+    let mut scroll_offset_y: i32 = 0;
+    let selected_path = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let selected_path_clone = selected_path.clone();
+    
+    let window_clone = window.clone();
+    event_loop.run(move |event, elwt| {
+        elwt.set_control_flow(ControlFlow::Wait);
+        
+        match event {
+            Event::UserEvent(UserEvent::ThumbnailLoaded) => {
+                window_clone.request_redraw();
+            }
+            Event::WindowEvent { event, .. } => match event {
+                WindowEvent::CloseRequested => {
+                    elwt.exit();
+                }
+                WindowEvent::KeyboardInput { event: KeyEvent { physical_key, state, .. }, .. } => {
+                    if state.is_pressed() {
+                        let images_len = images.lock().unwrap().len();
+                        let size = window_clone.inner_size();
+                        let (_width, height) = (size.width, size.height);
+
+                        let rows = (images_len + cols - 1) / cols;
+                        let item_full_height = config.thumb_height + PADDING;
+                        let total_content_height = (rows as u32) * item_full_height + PADDING;
+                        
+                        let effective_window_height_for_content = height.saturating_sub(2 * PADDING);
+
+                        let max_scroll_y = (total_content_height as i32).saturating_sub(effective_window_height_for_content as i32).max(0);
+
+                        if let PhysicalKey::Code(code) = physical_key {
+                            if let Some(action) = config.key_map.get(&code) {
+                                match action {
+                                    Action::Quit => {
+                                        elwt.exit();
+                                    }
+                                    Action::Select => {
+                                        let imgs = images.lock().unwrap();
+                                        *selected_path_clone.borrow_mut() = Some(imgs[selected].path.clone());
+                                        elwt.exit();
+                                    }
+                                    Action::Left => {
+                                        if selected > 0 {
+                                            selected -= 1;
+                                        } else {
+                                            selected = images_len - 1;
+                                        }
+                                    }
+                                    Action::Right => {
+                                        if selected < images_len - 1 {
+                                            selected += 1;
+                                        } else {
+                                            selected = 0;
+                                        }
+                                    }
+                                    Action::Up => {
+                                        if selected >= cols {
+                                            selected -= cols;
+                                        } else {
+
+                                            let col_idx = selected % cols;
+                                            let rows = (images_len + cols - 1) / cols;
+                                            let mut last_row_idx = (rows - 1) * cols + col_idx;
+                                            
+
+                                            if last_row_idx >= images_len {
+                                                last_row_idx -= cols;
+                                            }
+                                            selected = last_row_idx;
+                                        }
+                                    }
+                                    Action::Down => {
+                                        if selected + cols < images_len {
+                                            selected += cols;
+                                        } else {
+
+                                            selected = selected % cols;
+                                        }
+                                    }
+                                    Action::Top => {
+                                        selected = 0;
+                                    }
+                                    Action::Bottom => {
+                                        if images_len > 0 {
+                                           selected = images_len - 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        
+
+                        let current_selected_row = (selected / cols) as u32;
+                        let item_full_height = config.thumb_height + PADDING;
+                        
+                        let selected_item_top = (current_selected_row * item_full_height) as i32;
+                        let selected_item_bottom = ((current_selected_row + 1) * item_full_height) as i32;
+                        
+                        let effective_height = height.saturating_sub(2 * PADDING) as i32;
+                        
+                        if selected_item_top < scroll_offset_y {
+                            scroll_offset_y = selected_item_top;
+                        } else if selected_item_bottom > scroll_offset_y + effective_height {
+                             scroll_offset_y = selected_item_bottom - effective_height;
+                        }
+
+                         scroll_offset_y = scroll_offset_y.max(0).min(max_scroll_y);
+                         
+                         window_clone.request_redraw();
+                    }
+                }
+                WindowEvent::RedrawRequested => {
+                    let size = window_clone.inner_size();
+                    let (width, height) = (size.width, size.height);
+                    
+                    surface.resize(
+                        NonZeroU32::new(width).unwrap(),
+                        NonZeroU32::new(height).unwrap(),
+                    ).unwrap();
+                    
+                    let imgs = images.lock().unwrap();
+                    let mut buffer = surface.buffer_mut().unwrap();
+                    draw_frame(&mut buffer, width, height, &imgs, selected, &config, scroll_offset_y, cols);
+                    buffer.present().unwrap();
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }).unwrap();
+    
+    let final_path = selected_path.borrow().clone();
+    if let Some(path) = final_path {
+        println!("{}", path.display());
+    }
+}
