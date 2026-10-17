@@ -13,7 +13,7 @@ use winit::{
     keyboard::{KeyCode, PhysicalKey},
     platform::wayland::WindowBuilderExtWayland,
 };
-use softbuffer::{Context, Surface};
+use softbuffer::{AlphaMode, Context, Pixel, Surface};
 use image::GenericImageView;
 use image::imageops::FilterType;
 
@@ -83,8 +83,8 @@ impl Default for Config {
         key_map.insert(KeyCode::End, Action::Bottom);
 
         Self {
-            bg_color: 0x3C3836E6,
-            img_border_color: 0xFFC300FF,
+            bg_color: 0xE63C3836,
+            img_border_color: 0xFFFFC300,
             unselected_img_border_color: 0x00000000,
             thumb_width: THUMB_SIZE,
             thumb_height: THUMB_HEIGHT,
@@ -95,7 +95,7 @@ impl Default for Config {
             filter_type: FilterType::Lanczos3,
             border_width: 2,
             scrollbar_width: 10,
-            scrollbar_thumb_color: 0xBDAE93FF,
+            scrollbar_thumb_color: 0xFFBDAE93,
             cache_thumbnails: true,
             recursive: false,
             crop_thumbnails: true,
@@ -656,9 +656,22 @@ fn alpha_blend(over: u32, under: u32) -> u32 {
     (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b
 }
 
-fn draw_frame(buffer: &mut [u32], width: u32, height: u32, images: &[ImageEntry], selected: usize, config: &Config, scroll_offset_y: i32, cols: usize) {
+fn to_pixel(argb: u32) -> Pixel {
+    Pixel::new_rgba(
+        ((argb >> 16) & 0xFF) as u8,
+        ((argb >> 8) & 0xFF) as u8,
+        (argb & 0xFF) as u8,
+        ((argb >> 24) & 0xFF) as u8,
+    )
+}
 
-    buffer.fill(config.bg_color);
+fn from_pixel(pixel: Pixel) -> u32 {
+    ((pixel.a as u32) << 24) | ((pixel.r as u32) << 16) | ((pixel.g as u32) << 8) | (pixel.b as u32)
+}
+
+fn draw_frame(buffer: &mut [Pixel], stride: u32, width: u32, height: u32, images: &[ImageEntry], selected: usize, config: &Config, scroll_offset_y: i32, cols: usize) {
+
+    buffer.fill(to_pixel(config.bg_color));
     
     let rows = (images.len() + cols - 1) / cols;
 
@@ -734,8 +747,9 @@ fn draw_frame(buffer: &mut [u32], width: u32, height: u32, images: &[ImageEntry]
                     let is_vertical_border = by_screen < img_drawing_y || by_screen >= img_drawing_y + config.thumb_height as i32;
 
                     if is_horizontal_border || is_vertical_border {
-                        let idx_buffer = (by_screen as u32 * width + bx_screen as u32) as usize;
-                        buffer[idx_buffer] = alpha_blend(border_color, buffer[idx_buffer]);
+                        let idx_buffer = (by_screen as u32 * stride + bx_screen as u32) as usize;
+                        let current = from_pixel(buffer[idx_buffer]);
+                        buffer[idx_buffer] = to_pixel(alpha_blend(border_color, current));
                     }
                 }
             }
@@ -750,8 +764,9 @@ fn draw_frame(buffer: &mut [u32], width: u32, height: u32, images: &[ImageEntry]
                         let screen_y = screen_draw_start_y + (ty_src - clip_thumb_y1) as u32;
 
                         let pixel = thumbnail[((ty_src as u32) * config.thumb_width + (tx_src as u32)) as usize];
-                        let idx_buffer = (screen_y * width + screen_x) as usize;
-                        buffer[idx_buffer] = alpha_blend(pixel, buffer[idx_buffer]);
+                        let idx_buffer = (screen_y * stride + screen_x) as usize;
+                        let current = from_pixel(buffer[idx_buffer]);
+                        buffer[idx_buffer] = to_pixel(alpha_blend(pixel, current));
                     }
                 }
             }
@@ -764,8 +779,9 @@ fn draw_frame(buffer: &mut [u32], width: u32, height: u32, images: &[ImageEntry]
                         let screen_x = screen_draw_start_x + (tx_src - clip_thumb_x1) as u32;
                         let screen_y = screen_draw_start_y + (ty_src - clip_thumb_y1) as u32;
 
-                        let idx_buffer = (screen_y * width + screen_x) as usize;
-                        buffer[idx_buffer] = alpha_blend(placeholder_color, buffer[idx_buffer]);
+                        let idx_buffer = (screen_y * stride + screen_x) as usize;
+                        let current = from_pixel(buffer[idx_buffer]);
+                        buffer[idx_buffer] = to_pixel(alpha_blend(placeholder_color, current));
                     }
                 }
             }
@@ -785,8 +801,9 @@ fn draw_frame(buffer: &mut [u32], width: u32, height: u32, images: &[ImageEntry]
 
         for y in thumb_y..(thumb_y + thumb_height).min(height) {
             for x in track_x..width {
-                let idx = (y * width + x) as usize;
-                buffer[idx] = alpha_blend(config.scrollbar_thumb_color, buffer[idx]);
+                let idx = (y * stride + x) as usize;
+                let current = from_pixel(buffer[idx]);
+                buffer[idx] = to_pixel(alpha_blend(config.scrollbar_thumb_color, current));
             }
         }
     }
@@ -839,6 +856,7 @@ fn main() {
         .with_title("Image Picker")
         .with_inner_size(winit::dpi::PhysicalSize::new(config.window_width, config.window_height))
         .with_decorations(false)
+        .with_transparent((config.bg_color >> 24) & 0xFF != 0xFF)
         .with_resizable(false)
         .with_name("image_picker", "image_picker")
         .build(&event_loop)
@@ -914,6 +932,23 @@ fn main() {
     
     let context = Context::new(window.as_ref()).unwrap();
     let mut surface = Surface::new(&context, window.as_ref()).unwrap();
+
+    let alpha_mode = if (config.bg_color >> 24) & 0xFF != 0xFF
+        && surface.supports_alpha_mode(AlphaMode::Premultiplied)
+    {
+        AlphaMode::Premultiplied
+    } else if surface.supports_alpha_mode(AlphaMode::Ignored) {
+        AlphaMode::Ignored
+    } else {
+        AlphaMode::Opaque
+    };
+    surface
+        .configure(
+            NonZeroU32::new(window_width).unwrap(),
+            NonZeroU32::new(window_height).unwrap(),
+            alpha_mode,
+        )
+        .unwrap();
     
     let mut selected = 0;
     let mut scroll_offset_y: i32 = 0;
@@ -1037,8 +1072,31 @@ fn main() {
                     ).unwrap();
                     
                     let imgs = images.lock().unwrap();
-                    let mut buffer = surface.buffer_mut().unwrap();
-                    draw_frame(&mut buffer, width, height, &imgs, selected, &config, scroll_offset_y, cols);
+                    let mut buffer = surface.next_buffer().unwrap();
+                    let stride = buffer.byte_stride().get() / 4;
+                    let alpha_mode = buffer.alpha_mode();
+                    draw_frame(buffer.pixels(), stride, width, height, &imgs, selected, &config, scroll_offset_y, cols);
+
+                    // X11 depth-32 visuals carry premultiplied alpha too, despite reporting Ignored.
+                    let premultiply = alpha_mode == AlphaMode::Premultiplied
+                        || (alpha_mode == AlphaMode::Ignored && (config.bg_color >> 24) & 0xFF != 0xFF);
+                    if premultiply {
+                        for row in buffer.pixel_rows() {
+                            for pixel in row.iter_mut().take(width as usize) {
+                                if pixel.a != 0xFF {
+                                    pixel.r = ((pixel.r as u16 * pixel.a as u16) / 0xFF) as u8;
+                                    pixel.g = ((pixel.g as u16 * pixel.a as u16) / 0xFF) as u8;
+                                    pixel.b = ((pixel.b as u16 * pixel.a as u16) / 0xFF) as u8;
+                                }
+                            }
+                        }
+                    } else if alpha_mode == AlphaMode::Opaque {
+                        for row in buffer.pixel_rows() {
+                            for pixel in row.iter_mut().take(width as usize) {
+                                pixel.a = 0xFF;
+                            }
+                        }
+                    }
                     buffer.present().unwrap();
                 }
                 _ => {}
