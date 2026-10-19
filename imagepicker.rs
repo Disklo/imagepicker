@@ -8,10 +8,10 @@ use std::time::SystemTime;
 
 use winit::{
     event::{Event, WindowEvent, KeyEvent},
-    event_loop::{ControlFlow, EventLoopBuilder},
-    window::WindowBuilder,
+    event_loop::{ControlFlow, EventLoop},
+    window::Window,
     keyboard::{KeyCode, PhysicalKey},
-    platform::wayland::WindowBuilderExtWayland,
+    platform::wayland::WindowAttributesExtWayland,
 };
 use softbuffer::{AlphaMode, Context, Pixel, Surface};
 use image::GenericImageView;
@@ -847,20 +847,23 @@ fn main() {
         }).collect::<Vec<_>>()
     ));
     
-    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event()
-        .build()
-        .unwrap();
+    let event_loop = EventLoop::<UserEvent>::with_user_event().build().unwrap();
     let event_loop_proxy = event_loop.create_proxy();
     
-    let window = std::rc::Rc::new(WindowBuilder::new()
-        .with_title("Image Picker")
-        .with_inner_size(winit::dpi::PhysicalSize::new(config.window_width, config.window_height))
-        .with_decorations(false)
-        .with_transparent((config.bg_color >> 24) & 0xFF != 0xFF)
-        .with_resizable(false)
-        .with_name("image_picker", "image_picker")
-        .build(&event_loop)
-        .unwrap());
+    #[allow(deprecated)]
+    let window = std::rc::Rc::new(
+        event_loop
+            .create_window(
+                Window::default_attributes()
+                    .with_title("Image Picker")
+                    .with_inner_size(winit::dpi::PhysicalSize::new(config.window_width, config.window_height))
+                    .with_decorations(false)
+                    .with_transparent((config.bg_color >> 24) & 0xFF != 0xFF)
+                    .with_resizable(false)
+                    .with_name("image_picker", "image_picker"),
+            )
+            .unwrap(),
+    );
     
 
     if let Some(monitor) = window.current_monitor() {
@@ -956,6 +959,7 @@ fn main() {
     let selected_path_clone = selected_path.clone();
     
     let window_clone = window.clone();
+    #[allow(deprecated)]
     event_loop.run(move |event, elwt| {
         elwt.set_control_flow(ControlFlow::Wait);
         
