@@ -2,7 +2,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
 use std::thread;
 use std::time::SystemTime;
 
@@ -890,35 +890,33 @@ fn main() {
     
 
     let images_clone = images.clone();
-    let num_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(8);
+    let num_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     
     thread::spawn(move || {
         let config_clone = config_clone.clone();
-        let paths: Vec<PathBuf> = {
+        let paths = Arc::new({
             let imgs = images_clone.lock().unwrap();
-            imgs.iter().map(|e| e.path.clone()).collect()
-        };
-        
-        let chunk_size = (paths.len() + num_threads - 1) / num_threads;
-        let handles: Vec<_> = paths
-            .chunks(chunk_size)
-            .enumerate()
-            .map(|(chunk_idx, chunk)| {
-                let chunk = chunk.to_vec();
+            imgs.iter().map(|e| e.path.clone()).collect::<Vec<_>>()
+        });
+        let next = Arc::new(AtomicUsize::new(0));
+        let handles: Vec<_> = (0..num_threads)
+            .map(|_| {
+                let config_clone = config_clone.clone();
                 let images_clone = images_clone.clone();
                 let event_loop_proxy = event_loop_proxy.clone();
-                let base_idx = chunk_idx * chunk_size;
-                let config_clone = config_clone.clone();
+                let paths = paths.clone();
+                let next = next.clone();
                 
                 thread::spawn(move || {
-                    for (i, path) in chunk.iter().enumerate() {
-                        if let Some(thumbnail) = load_thumbnail(path, &config_clone) {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= paths.len() {
+                            break;
+                        }
+                        if let Some(thumbnail) = load_thumbnail(&paths[i], &config_clone) {
                             {
                                 let mut imgs = images_clone.lock().unwrap();
-                                imgs[base_idx + i].thumbnail = Some(thumbnail);
+                                imgs[i].thumbnail = Some(thumbnail);
                             }
                             let _ = event_loop_proxy.send_event(UserEvent::ThumbnailLoaded);
                         }
