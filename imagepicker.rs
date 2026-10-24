@@ -957,13 +957,20 @@ fn main() {
     let selected_path_clone = selected_path.clone();
     
     let window_clone = window.clone();
+    let frame_budget = std::time::Duration::from_millis(16);
+    let mut redraw_dirty = false;
+    let mut redraw_requested = false;
+    let mut last_frame_at: Option<std::time::Instant> = None;
     #[allow(deprecated)]
     event_loop.run(move |event, elwt| {
-        elwt.set_control_flow(ControlFlow::Wait);
-        
         match event {
             Event::UserEvent(UserEvent::ThumbnailLoaded) => {
-                window_clone.request_redraw();
+                redraw_dirty = true;
+                let frame_due = last_frame_at.map_or(true, |t| t.elapsed() >= frame_budget);
+                if frame_due && !redraw_requested {
+                    redraw_requested = true;
+                    window_clone.request_redraw();
+                }
             }
             Event::WindowEvent { event, .. } => match event {
                 WindowEvent::CloseRequested => {
@@ -1061,10 +1068,13 @@ fn main() {
 
                          scroll_offset_y = scroll_offset_y.max(0).min(max_scroll_y);
                          
+                         redraw_requested = true;
                          window_clone.request_redraw();
                     }
                 }
                 WindowEvent::RedrawRequested => {
+                    redraw_dirty = false;
+                    redraw_requested = false;
                     let size = window_clone.inner_size();
                     let (width, height) = (size.width, size.height);
                     
@@ -1100,10 +1110,25 @@ fn main() {
                         }
                     }
                     buffer.present().unwrap();
+                    last_frame_at = Some(std::time::Instant::now());
                 }
                 _ => {}
             },
-            _ => {}
+            _ => {
+                if redraw_dirty && !redraw_requested
+                    && last_frame_at.map_or(true, |t| t.elapsed() >= frame_budget)
+                {
+                    redraw_requested = true;
+                    window_clone.request_redraw();
+                }
+                if redraw_dirty && !redraw_requested {
+                    if let Some(t) = last_frame_at {
+                        elwt.set_control_flow(ControlFlow::WaitUntil(t + frame_budget));
+                    }
+                } else {
+                    elwt.set_control_flow(ControlFlow::Wait);
+                }
+            }
         }
     }).unwrap();
     
