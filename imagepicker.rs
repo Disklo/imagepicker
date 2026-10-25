@@ -615,43 +615,32 @@ fn collect_image_paths(folder: &Path, config: &Config) -> Vec<PathBuf> {
     paths
 }
 
+fn premultiply(argb: u32) -> u32 {
+    let a = (argb >> 24) & 0xFF;
+    if a == 0xFF {
+        return argb;
+    }
+    let r = ((argb >> 16) & 0xFF) * a / 255;
+    let g = ((argb >> 8) & 0xFF) * a / 255;
+    let b = (argb & 0xFF) * a / 255;
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+
 fn alpha_blend(over: u32, under: u32) -> u32 {
-    let over_a = (over >> 24) & 0xff;
-    
+    let over_a = (over >> 24) & 0xFF;
+    if over_a == 255 {
+        return over;
+    }
+    if over_a == 0 {
+        return under;
+    }
 
-    if over_a == 255 { return over; } 
-    if over_a == 0 { return under; }
-
-    let under_a = (under >> 24) & 0xff;
-    if under_a == 0 { return over; }
-
-    let over_r = (over >> 16) & 0xff;
-    let over_g = (over >> 8) & 0xff;
-    let over_b = over & 0xff;
-
-    let under_r = (under >> 16) & 0xff;
-    let under_g = (under >> 8) & 0xff;
-    let under_b = under & 0xff;
-
-
-    let over_a_norm = over_a;
-    let under_a_norm = under_a;
-    let inv_over_a = 255 - over_a_norm;
-
-
-    let out_a = over_a_norm + ((under_a_norm * inv_over_a) / 255);
-    
-    if out_a == 0 { return 0; }
-
-
-
-
-
-    
-
-    let out_r = (over_r * over_a_norm + (under_r * under_a_norm * inv_over_a) / 255) / out_a;
-    let out_g = (over_g * over_a_norm + (under_g * under_a_norm * inv_over_a) / 255) / out_a;
-    let out_b = (over_b * over_a_norm + (under_b * under_a_norm * inv_over_a) / 255) / out_a;
+    let inv_over_a = 255 - over_a;
+    let under_a = (under >> 24) & 0xFF;
+    let out_a = over_a + (under_a * inv_over_a) / 255;
+    let out_r = ((over >> 16) & 0xFF) + (((under >> 16) & 0xFF) * inv_over_a) / 255;
+    let out_g = ((over >> 8) & 0xFF) + (((under >> 8) & 0xFF) * inv_over_a) / 255;
+    let out_b = (over & 0xFF) + ((under & 0xFF) * inv_over_a) / 255;
 
     (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b
 }
@@ -671,7 +660,7 @@ fn from_pixel(pixel: Pixel) -> u32 {
 
 fn draw_frame(buffer: &mut [Pixel], stride: u32, width: u32, height: u32, images: &[ImageEntry], selected: usize, config: &Config, scroll_offset_y: i32, cols: usize) {
 
-    buffer.fill(to_pixel(config.bg_color));
+    buffer.fill(to_pixel(premultiply(config.bg_color)));
     
     let rows = (images.len() + cols - 1) / cols;
 
@@ -692,6 +681,9 @@ fn draw_frame(buffer: &mut [Pixel], stride: u32, width: u32, height: u32, images
     let content_top = PADDING as i32;
     let content_right = content_left + total_grid_width as i32;
     let content_bottom = height as i32 - PADDING as i32;
+
+    let selected_border = premultiply(config.img_border_color);
+    let unselected_border = premultiply(config.unselected_img_border_color);
 
     for (idx, img_entry) in images.iter().enumerate() {
         let col = idx % cols;
@@ -722,9 +714,9 @@ fn draw_frame(buffer: &mut [Pixel], stride: u32, width: u32, height: u32, images
 
 
         let border_color = if idx == selected {
-            config.img_border_color
+            selected_border
         } else {
-            config.unselected_img_border_color
+            unselected_border
         };
 
 
@@ -798,12 +790,13 @@ fn draw_frame(buffer: &mut [Pixel], stride: u32, width: u32, height: u32, images
         thumb_height = thumb_height.max(10);
 
         let thumb_y = track_y + ((scroll_offset_y as f64 / max_scroll as f64) * (track_height - thumb_height) as f64) as u32;
+        let scrollbar_color = premultiply(config.scrollbar_thumb_color);
 
         for y in thumb_y..(thumb_y + thumb_height).min(height) {
             for x in track_x..width {
                 let idx = (y * stride + x) as usize;
                 let current = from_pixel(buffer[idx]);
-                buffer[idx] = to_pixel(alpha_blend(config.scrollbar_thumb_color, current));
+                buffer[idx] = to_pixel(alpha_blend(scrollbar_color, current));
             }
         }
     }
@@ -913,7 +906,10 @@ fn main() {
                         if i >= paths.len() {
                             break;
                         }
-                        if let Some(thumbnail) = load_thumbnail(&paths[i], &config_clone) {
+                        if let Some(mut thumbnail) = load_thumbnail(&paths[i], &config_clone) {
+                            for pixel in &mut thumbnail {
+                                *pixel = premultiply(*pixel);
+                            }
                             {
                                 let mut imgs = images_clone.lock().unwrap();
                                 imgs[i].thumbnail = Some(thumbnail);
@@ -1089,23 +1085,18 @@ fn main() {
                     let alpha_mode = buffer.alpha_mode();
                     draw_frame(buffer.pixels(), stride, width, height, &imgs, selected, &config, scroll_offset_y, cols);
 
-                    // X11 depth-32 visuals carry premultiplied alpha too, despite reporting Ignored.
-                    let premultiply = alpha_mode == AlphaMode::Premultiplied
-                        || (alpha_mode == AlphaMode::Ignored && (config.bg_color >> 24) & 0xFF != 0xFF);
-                    if premultiply {
+                    if alpha_mode == AlphaMode::Opaque {
                         for row in buffer.pixel_rows() {
                             for pixel in row.iter_mut().take(width as usize) {
-                                if pixel.a != 0xFF {
-                                    pixel.r = ((pixel.r as u16 * pixel.a as u16) / 0xFF) as u8;
-                                    pixel.g = ((pixel.g as u16 * pixel.a as u16) / 0xFF) as u8;
-                                    pixel.b = ((pixel.b as u16 * pixel.a as u16) / 0xFF) as u8;
+                                if pixel.a == 0 {
+                                    *pixel = Pixel::new_rgb(0, 0, 0);
+                                } else if pixel.a != 0xFF {
+                                    let a = pixel.a as u16;
+                                    pixel.r = ((pixel.r as u16 * 0xFF) / a).min(0xFF) as u8;
+                                    pixel.g = ((pixel.g as u16 * 0xFF) / a).min(0xFF) as u8;
+                                    pixel.b = ((pixel.b as u16 * 0xFF) / a).min(0xFF) as u8;
+                                    pixel.a = 0xFF;
                                 }
-                            }
-                        }
-                    } else if alpha_mode == AlphaMode::Opaque {
-                        for row in buffer.pixel_rows() {
-                            for pixel in row.iter_mut().take(width as usize) {
-                                pixel.a = 0xFF;
                             }
                         }
                     }
