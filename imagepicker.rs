@@ -401,7 +401,7 @@ fn load_config() -> Config {
 
 struct ImageEntry {
     path: PathBuf,
-    thumbnail: Option<Vec<u32>>,
+    thumbnail: Option<Arc<Vec<u32>>>,
 }
 
 fn fnv1a(data: &[u8]) -> u64 {
@@ -658,11 +658,11 @@ fn from_pixel(pixel: Pixel) -> u32 {
     ((pixel.a as u32) << 24) | ((pixel.r as u32) << 16) | ((pixel.g as u32) << 8) | (pixel.b as u32)
 }
 
-fn draw_frame(buffer: &mut [Pixel], stride: u32, width: u32, height: u32, images: &[ImageEntry], selected: usize, config: &Config, scroll_offset_y: i32, cols: usize) {
+fn draw_frame(buffer: &mut [Pixel], stride: u32, width: u32, height: u32, thumbnails: &[Option<Arc<Vec<u32>>>], selected: usize, config: &Config, scroll_offset_y: i32, cols: usize) {
 
     buffer.fill(to_pixel(premultiply(config.bg_color)));
     
-    let rows = (images.len() + cols - 1) / cols;
+    let rows = (thumbnails.len() + cols - 1) / cols;
 
     let item_full_height = config.thumb_height + PADDING;
     let total_content_height = (rows as u32) * item_full_height + PADDING;
@@ -685,7 +685,7 @@ fn draw_frame(buffer: &mut [Pixel], stride: u32, width: u32, height: u32, images
     let selected_border = premultiply(config.img_border_color);
     let unselected_border = premultiply(config.unselected_img_border_color);
 
-    for (idx, img_entry) in images.iter().enumerate() {
+    for (idx, thumbnail_entry) in thumbnails.iter().enumerate() {
         let col = idx % cols;
         let row = idx / cols;
 
@@ -748,7 +748,7 @@ fn draw_frame(buffer: &mut [Pixel], stride: u32, width: u32, height: u32, images
         }
 
 
-        if let Some(thumbnail) = &img_entry.thumbnail {
+        if let Some(thumbnail) = thumbnail_entry {
             if clip_thumb_x1 < clip_thumb_x2 && clip_thumb_y1 < clip_thumb_y2 {
                 for ty_src in clip_thumb_y1..clip_thumb_y2 {
                     for tx_src in clip_thumb_x1..clip_thumb_x2 {
@@ -912,7 +912,7 @@ fn main() {
                             }
                             {
                                 let mut imgs = images_clone.lock().unwrap();
-                                imgs[i].thumbnail = Some(thumbnail);
+                                imgs[i].thumbnail = Some(Arc::new(thumbnail));
                             }
                             let _ = event_loop_proxy.send_event(UserEvent::ThumbnailLoaded);
                         }
@@ -1079,11 +1079,14 @@ fn main() {
                         NonZeroU32::new(height).unwrap(),
                     ).unwrap();
                     
-                    let imgs = images.lock().unwrap();
+                    let thumbnails: Vec<Option<Arc<Vec<u32>>>> = {
+                        let imgs = images.lock().unwrap();
+                        imgs.iter().map(|e| e.thumbnail.clone()).collect()
+                    };
                     let mut buffer = surface.next_buffer().unwrap();
                     let stride = buffer.byte_stride().get() / 4;
                     let alpha_mode = buffer.alpha_mode();
-                    draw_frame(buffer.pixels(), stride, width, height, &imgs, selected, &config, scroll_offset_y, cols);
+                    draw_frame(buffer.pixels(), stride, width, height, &thumbnails, selected, &config, scroll_offset_y, cols);
 
                     if alpha_mode == AlphaMode::Opaque {
                         for row in buffer.pixel_rows() {
