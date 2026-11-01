@@ -451,7 +451,7 @@ fn load_thumbnail(path: &Path, config: &Config) -> Option<Vec<u32>> {
         hasher_input.extend_from_slice(&mtime.to_le_bytes());
         hasher_input.extend_from_slice(&size.to_le_bytes());
         
-        let config_str = format!("{}_{}_{}_{}_{}_{}", config.thumb_width, config.thumb_height, config.max_crop_width, config.max_crop_height, filter_str, config.crop_thumbnails);
+        let config_str = format!("{}_{}_{}_{}_{}_{}_2", config.thumb_width, config.thumb_height, config.max_crop_width, config.max_crop_height, filter_str, config.crop_thumbnails);
         hasher_input.extend_from_slice(config_str.as_bytes());
         
         let hash = fnv1a(&hasher_input);
@@ -522,22 +522,53 @@ fn generate_thumbnail(path: &Path, config: &Config) -> Option<Vec<u32>> {
         let y = (img_height.saturating_sub(crop_height)) / 2;
         
         let cropped = image::imageops::crop_imm(&img, x, y, crop_width, crop_height).to_image();
-        
 
-        image::imageops::resize(
-            &cropped,
-            config.thumb_width,
-            config.thumb_height,
-            config.filter_type
-        )
+        let smooth = matches!(config.filter_type, FilterType::Lanczos3 | FilterType::CatmullRom | FilterType::Gaussian);
+        if smooth && (crop_width > config.thumb_width * 2 || crop_height > config.thumb_height * 2) {
+            let prescaled = image::imageops::resize(
+                &cropped,
+                config.thumb_width * 2,
+                config.thumb_height * 2,
+                FilterType::Triangle
+            );
+            image::imageops::resize(
+                &prescaled,
+                config.thumb_width,
+                config.thumb_height,
+                config.filter_type
+            )
+        } else {
+            image::imageops::resize(
+                &cropped,
+                config.thumb_width,
+                config.thumb_height,
+                config.filter_type
+            )
+        }
     } else {
 
-        let thumb = image::imageops::resize(
-            &img,
-            config.thumb_width,
-            config.thumb_height,
-            config.filter_type
-        );
+        let smooth = matches!(config.filter_type, FilterType::Lanczos3 | FilterType::CatmullRom | FilterType::Gaussian);
+        let thumb = if smooth && (img_width > config.thumb_width * 4 || img_height > config.thumb_height * 4) {
+            let prescaled = image::imageops::resize(
+                &img,
+                config.thumb_width * 4,
+                config.thumb_height * 4,
+                FilterType::Triangle
+            );
+            image::imageops::resize(
+                &prescaled,
+                config.thumb_width,
+                config.thumb_height,
+                config.filter_type
+            )
+        } else {
+            image::imageops::resize(
+                &img,
+                config.thumb_width,
+                config.thumb_height,
+                config.filter_type
+            )
+        };
         
         let (tw, th) = thumb.dimensions();
         if tw != config.thumb_width || th != config.thumb_height {
