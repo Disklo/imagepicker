@@ -2,7 +2,8 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::SystemTime;
 
@@ -55,6 +56,8 @@ struct Config {
     cache_thumbnails: bool,
     recursive: bool,
     crop_thumbnails: bool,
+    lazy_loading: bool,
+    max_resident_thumbnails: usize,
     sort_order: String,
     sort_direction: String,
     key_map: std::collections::HashMap<KeyCode, Action>,
@@ -99,6 +102,8 @@ impl Default for Config {
             cache_thumbnails: true,
             recursive: false,
             crop_thumbnails: true,
+            lazy_loading: true,
+            max_resident_thumbnails: 1024,
             sort_order: "modified".to_string(),
             sort_direction: "asc".to_string(),
             key_map,
@@ -230,6 +235,11 @@ scrollbar_thumb_color = BDAE93FF
 # Caching
 cache_thumbnails = true
 
+# Lazy loading: only decode thumbnails near the visible area
+lazy_loading = true
+# Maximum number of thumbnails held in memory (visible area is never evicted)
+max_resident_thumbnails = 1024
+
 # Features
 recursive = false
 crop_thumbnails = true
@@ -358,6 +368,14 @@ fn load_config() -> Config {
                         "crop_thumbnails" => {
                             config.crop_thumbnails = value.parse().unwrap_or(true);
                         }
+                        "lazy_loading" => {
+                            config.lazy_loading = value.parse().unwrap_or(true);
+                        }
+                        "max_resident_thumbnails" => {
+                            if let Ok(n) = value.parse() {
+                                config.max_resident_thumbnails = n;
+                            }
+                        }
                         "sort_order" => {
                             config.sort_order = value.to_string();
                         }
@@ -402,6 +420,105 @@ fn load_config() -> Config {
 struct ImageEntry {
     path: PathBuf,
     thumbnail: Option<Arc<Vec<u32>>>,
+}
+
+struct LoadScheduler {
+    state: Mutex<LoadState>,
+    work_available: Condvar,
+}
+
+struct LoadState {
+    queue: VecDeque<usize>,
+    needed: HashSet<usize>,
+    in_flight: HashSet<usize>,
+}
+
+impl LoadScheduler {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(LoadState {
+                queue: VecDeque::new(),
+                needed: HashSet::new(),
+                in_flight: HashSet::new(),
+            }),
+            work_available: Condvar::new(),
+        }
+    }
+
+    fn set_needed(&self, needed: &[usize], loaded: &HashSet<usize>) {
+        let mut state = self.state.lock().unwrap();
+        state.needed = needed.iter().copied().collect();
+        state.queue = needed
+            .iter()
+            .copied()
+            .filter(|i| !state.in_flight.contains(i) && !loaded.contains(i))
+            .collect();
+        self.work_available.notify_all();
+    }
+
+    fn take_work(&self) -> usize {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            while let Some(i) = state.queue.pop_front() {
+                if state.needed.contains(&i) && !state.in_flight.contains(&i) {
+                    state.in_flight.insert(i);
+                    return i;
+                }
+            }
+            state = self.work_available.wait(state).unwrap();
+        }
+    }
+
+    fn finish(&self, i: usize) {
+        self.state.lock().unwrap().in_flight.remove(&i);
+    }
+}
+
+fn needed_range(total: usize, cols: usize, window_height: u32, scroll_offset_y: i32, config: &Config) -> (usize, usize) {
+    let rows = ((total + cols - 1) / cols) as i32;
+    let item_h = (config.thumb_height + PADDING) as i32;
+    let first_row = ((scroll_offset_y + PADDING as i32 - config.thumb_height as i32).div_euclid(item_h) + 1).clamp(0, rows - 1);
+    let last_row = ((scroll_offset_y + window_height as i32 - PADDING as i32 - 1).div_euclid(item_h)).clamp(0, rows - 1);
+    let margin = 3;
+    let start_row = (first_row - margin).max(0);
+    let end_row = (last_row + margin).min(rows - 1);
+    (start_row as usize * cols, (((end_row + 1) as usize) * cols).min(total))
+}
+
+fn update_needed(scheduler: &LoadScheduler, images: &Mutex<Vec<ImageEntry>>, config: &Config, cols: usize, window_height: u32, scroll_offset_y: i32) {
+    if !config.lazy_loading {
+        return;
+    }
+    let total = images.lock().unwrap().len();
+    if total == 0 {
+        return;
+    }
+
+    let (start_idx, end_idx) = needed_range(total, cols, window_height, scroll_offset_y, config);
+    let needed: Vec<usize> = (start_idx..end_idx).collect();
+    let needed_set: HashSet<usize> = needed.iter().copied().collect();
+
+    let loaded: HashSet<usize> = {
+        let imgs = images.lock().unwrap();
+        imgs.iter().enumerate().filter(|(_, e)| e.thumbnail.is_some()).map(|(i, _)| i).collect()
+    };
+
+    if loaded.len() > config.max_resident_thumbnails {
+        let mut candidates: Vec<usize> = loaded.iter().copied().filter(|i| !needed_set.contains(i)).collect();
+        let distance = |i: usize| if i < start_idx { start_idx - i } else if i >= end_idx { i - end_idx + 1 } else { 0 };
+        candidates.sort_by_key(|&i| std::cmp::Reverse(distance(i)));
+        let mut count = loaded.len();
+        let mut imgs = images.lock().unwrap();
+        for idx in candidates {
+            if count <= config.max_resident_thumbnails {
+                break;
+            }
+            imgs[idx].thumbnail = None;
+            count -= 1;
+        }
+    }
+
+    scheduler.set_needed(&needed, &loaded);
 }
 
 fn fnv1a(data: &[u8]) -> u64 {
@@ -913,50 +1030,44 @@ fn main() {
     let cols = ((avail_width.saturating_sub(min_gap) / col_increment) as usize).max(1);
     
 
-    let images_clone = images.clone();
+    let scheduler = Arc::new(LoadScheduler::new());
+    let paths = Arc::new(image_paths);
     let num_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    
-    thread::spawn(move || {
+    for _ in 0..num_threads {
         let config_clone = config_clone.clone();
-        let paths = Arc::new({
-            let imgs = images_clone.lock().unwrap();
-            imgs.iter().map(|e| e.path.clone()).collect::<Vec<_>>()
-        });
-        let next = Arc::new(AtomicUsize::new(0));
-        let handles: Vec<_> = (0..num_threads)
-            .map(|_| {
-                let config_clone = config_clone.clone();
-                let images_clone = images_clone.clone();
-                let event_loop_proxy = event_loop_proxy.clone();
-                let paths = paths.clone();
-                let next = next.clone();
-                
-                thread::spawn(move || {
-                    loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        if i >= paths.len() {
-                            break;
-                        }
-                        if let Some(mut thumbnail) = load_thumbnail(&paths[i], &config_clone) {
-                            for pixel in &mut thumbnail {
-                                *pixel = premultiply(*pixel);
-                            }
-                            {
-                                let mut imgs = images_clone.lock().unwrap();
-                                imgs[i].thumbnail = Some(Arc::new(thumbnail));
-                            }
-                            let _ = event_loop_proxy.send_event(UserEvent::ThumbnailLoaded);
-                        }
-                    }
-                })
-            })
-            .collect();
-        
+        let images_clone = images.clone();
+        let event_loop_proxy = event_loop_proxy.clone();
+        let paths = paths.clone();
+        let scheduler_clone = scheduler.clone();
 
-        for handle in handles {
-            let _ = handle.join();
-        }
-    });
+        thread::spawn(move || {
+            loop {
+                let i = scheduler_clone.take_work();
+                let already_loaded = {
+                    let imgs = images_clone.lock().unwrap();
+                    imgs[i].thumbnail.is_some()
+                };
+                if !already_loaded {
+                    if let Some(mut thumbnail) = load_thumbnail(&paths[i], &config_clone) {
+                        for pixel in &mut thumbnail {
+                            *pixel = premultiply(*pixel);
+                        }
+                        {
+                            let mut imgs = images_clone.lock().unwrap();
+                            imgs[i].thumbnail = Some(Arc::new(thumbnail));
+                        }
+                        let _ = event_loop_proxy.send_event(UserEvent::ThumbnailLoaded);
+                    }
+                }
+                scheduler_clone.finish(i);
+            }
+        });
+    }
+    if config.lazy_loading {
+        update_needed(&scheduler, &images, &config, cols, window_height, 0);
+    } else {
+        scheduler.set_needed(&(0..paths.len()).collect::<Vec<_>>(), &HashSet::new());
+    }
     
     let context = Context::new(window.as_ref()).unwrap();
     let mut surface = Surface::new(&context, window.as_ref()).unwrap();
@@ -984,6 +1095,7 @@ fn main() {
     let selected_path_clone = selected_path.clone();
     
     let window_clone = window.clone();
+    let scheduler_clone = scheduler.clone();
     let frame_budget = std::time::Duration::from_millis(16);
     let mut redraw_dirty = false;
     let mut redraw_requested = false;
@@ -1094,6 +1206,7 @@ fn main() {
                         }
 
                          scroll_offset_y = scroll_offset_y.max(0).min(max_scroll_y);
+                         update_needed(&scheduler_clone, &images, &config, cols, height, scroll_offset_y);
                          
                          redraw_requested = true;
                          window_clone.request_redraw();
@@ -1160,5 +1273,34 @@ fn main() {
     let final_path = selected_path.borrow().clone();
     if let Some(path) = final_path {
         println!("{}", path.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn needed_range_at_top() {
+        let config = Config::default();
+        assert_eq!(needed_range(2000, 10, 1000, 0, &config), (0, 120));
+    }
+
+    #[test]
+    fn needed_range_scrolled() {
+        let config = Config::default();
+        assert_eq!(needed_range(2000, 10, 1000, 1220, &config), (70, 220));
+    }
+
+    #[test]
+    fn needed_range_clamps_to_total() {
+        let config = Config::default();
+        assert_eq!(needed_range(95, 10, 1000, 250, &config), (0, 95));
+    }
+
+    #[test]
+    fn needed_range_tiny_window() {
+        let config = Config::default();
+        assert_eq!(needed_range(2000, 10, 50, 0, &config), (0, 40));
     }
 }
