@@ -58,6 +58,7 @@ struct Config {
     crop_thumbnails: bool,
     lazy_loading: bool,
     max_resident_thumbnails: usize,
+    use_embedded_thumbnails: bool,
     sort_order: String,
     sort_direction: String,
     key_map: std::collections::HashMap<KeyCode, Action>,
@@ -104,6 +105,7 @@ impl Default for Config {
             crop_thumbnails: true,
             lazy_loading: true,
             max_resident_thumbnails: 1024,
+            use_embedded_thumbnails: true,
             sort_order: "modified".to_string(),
             sort_direction: "asc".to_string(),
             key_map,
@@ -243,6 +245,8 @@ max_resident_thumbnails = 1024
 # Features
 recursive = false
 crop_thumbnails = true
+# Use embedded EXIF thumbnails in JPEGs when available (faster; may be stale after editing the image)
+use_embedded_thumbnails = true
 # Sort order: name, modified, created
 sort_order = modified
 # Sort direction: asc, desc
@@ -375,6 +379,9 @@ fn load_config() -> Config {
                             if let Ok(n) = value.parse() {
                                 config.max_resident_thumbnails = n;
                             }
+                        }
+                        "use_embedded_thumbnails" => {
+                            config.use_embedded_thumbnails = value.parse().unwrap_or(true);
                         }
                         "sort_order" => {
                             config.sort_order = value.to_string();
@@ -568,7 +575,7 @@ fn load_thumbnail(path: &Path, config: &Config) -> Option<Vec<u32>> {
         hasher_input.extend_from_slice(&mtime.to_le_bytes());
         hasher_input.extend_from_slice(&size.to_le_bytes());
         
-        let config_str = format!("{}_{}_{}_{}_{}_{}_2", config.thumb_width, config.thumb_height, config.max_crop_width, config.max_crop_height, filter_str, config.crop_thumbnails);
+        let config_str = format!("{}_{}_{}_{}_{}_{}_2_{}", config.thumb_width, config.thumb_height, config.max_crop_width, config.max_crop_height, filter_str, config.crop_thumbnails, config.use_embedded_thumbnails);
         hasher_input.extend_from_slice(config_str.as_bytes());
         
         let hash = fnv1a(&hasher_input);
@@ -610,11 +617,123 @@ fn load_thumbnail(path: &Path, config: &Config) -> Option<Vec<u32>> {
     None
 }
 
+fn exif_thumbnail_bytes(data: &[u8]) -> Option<&[u8]> {
+    fn u16_at(data: &[u8], at: usize, big_endian: bool) -> Option<u16> {
+        let b = data.get(at..at + 2)?;
+        Some(if big_endian { u16::from_be_bytes([b[0], b[1]]) } else { u16::from_le_bytes([b[0], b[1]]) })
+    }
+    fn u32_at(data: &[u8], at: usize, big_endian: bool) -> Option<u32> {
+        let b = data.get(at..at + 4)?;
+        Some(if big_endian { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) } else { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) })
+    }
+
+    if data.len() < 4 || &data[0..2] != b"\xFF\xD8" {
+        return None;
+    }
+    let mut pos = 2;
+    while pos + 4 <= data.len() {
+        if data[pos] != 0xFF {
+            return None;
+        }
+        let marker = data[pos + 1];
+        if marker == 0xDA {
+            break;
+        }
+        if marker == 0x01 || (0xD0..=0xD9).contains(&marker) {
+            pos += 2;
+            continue;
+        }
+        let len = u16_at(data, pos + 2, true)? as usize;
+        if len < 2 {
+            return None;
+        }
+        let seg_end = pos + 2 + len;
+        if seg_end > data.len() {
+            return None;
+        }
+        let payload = &data[pos + 4..seg_end];
+        if marker == 0xE1 && payload.len() >= 6 && &payload[0..6] == b"Exif\0\0" {
+            let tiff = &payload[6..];
+            if tiff.len() < 8 {
+                return None;
+            }
+            let big_endian = match &tiff[0..2] {
+                b"MM" => true,
+                b"II" => false,
+                _ => return None,
+            };
+            if u16_at(tiff, 2, big_endian)? != 42 {
+                return None;
+            }
+            let mut ifd_off = u32_at(tiff, 4, big_endian)? as usize;
+            for _ in 0..2 {
+                let count = u16_at(tiff, ifd_off, big_endian)? as usize;
+                let entries = ifd_off + 2;
+                let (mut thumb_off, mut thumb_len) = (None, None);
+                for i in 0..count {
+                    let e = entries + i * 12;
+                    let tag = u16_at(tiff, e, big_endian)?;
+                    let value = match u16_at(tiff, e + 2, big_endian)? {
+                        3 => u16_at(tiff, e + 8, big_endian)? as u32,
+                        4 => u32_at(tiff, e + 8, big_endian)?,
+                        _ => continue,
+                    };
+                    if tag == 0x0201 {
+                        thumb_off = Some(value as usize);
+                    } else if tag == 0x0202 {
+                        thumb_len = Some(value as usize);
+                    }
+                }
+                if thumb_off.is_some() || thumb_len.is_some() {
+                    return match (thumb_off, thumb_len) {
+                        (Some(off), Some(len)) => tiff.get(off..off + len),
+                        _ => None,
+                    };
+                }
+                ifd_off = u32_at(tiff, entries + count * 12, big_endian)? as usize;
+                if ifd_off == 0 {
+                    return None;
+                }
+            }
+            return None;
+        }
+        pos = seg_end;
+    }
+    None
+}
+
+fn embedded_jpeg_thumbnail(path: &Path, config: &Config) -> Option<image::DynamicImage> {
+    use std::io::Read;
+
+    let is_jpeg = path.extension().map_or(false, |e| matches!(e.to_string_lossy().to_lowercase().as_str(), "jpg" | "jpeg"));
+    if !is_jpeg {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    let mut data = vec![0u8; 262144];
+    let n = file.read(&mut data).ok()?;
+    data.truncate(n);
+    let thumb = exif_thumbnail_bytes(&data)?;
+    let img = image::load_from_memory_with_format(thumb, image::ImageFormat::Jpeg).ok()?;
+    let (w, h) = img.dimensions();
+    if w < config.thumb_width || h < config.thumb_height {
+        return None;
+    }
+    Some(img)
+}
+
 fn generate_thumbnail(path: &Path, config: &Config) -> Option<Vec<u32>> {
 
-    let file = std::fs::File::open(path).ok()?;
-    let reader = std::io::BufReader::new(file);
-    let img = image::load(reader, image::ImageFormat::from_path(path).ok()?).ok()?;
+    let decode_full = |path: &Path| -> Option<image::DynamicImage> {
+        let file = std::fs::File::open(path).ok()?;
+        let reader = std::io::BufReader::new(file);
+        image::load(reader, image::ImageFormat::from_path(path).ok()?).ok()
+    };
+    let img = if config.use_embedded_thumbnails {
+        embedded_jpeg_thumbnail(path, config).or_else(|| decode_full(path))?
+    } else {
+        decode_full(path)?
+    };
     let (img_width, img_height) = img.dimensions();
     
     let thumb = if config.crop_thumbnails {
@@ -1302,5 +1421,43 @@ mod tests {
     fn needed_range_tiny_window() {
         let config = Config::default();
         assert_eq!(needed_range(2000, 10, 50, 0, &config), (0, 40));
+    }
+
+    #[test]
+    fn exif_thumbnail_extracted() {
+        let thumb: &[u8] = b"\xFF\xD8fake-thumb-data\xFF\xD9";
+        // TIFF (little-endian): header, empty IFD0, IFD1 with offset/length, thumb at 44.
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&0u16.to_le_bytes());
+        tiff.extend_from_slice(&14u32.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        for (tag, value) in [(0x0201u16, 44u32), (0x0202u16, thumb.len() as u32)] {
+            tiff.extend_from_slice(&tag.to_le_bytes());
+            tiff.extend_from_slice(&4u16.to_le_bytes());
+            tiff.extend_from_slice(&1u32.to_le_bytes());
+            tiff.extend_from_slice(&value.to_le_bytes());
+        }
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(tiff.len(), 44);
+        tiff.extend_from_slice(thumb);
+
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        let seg_len = (2 + 6 + tiff.len()) as u16;
+        jpeg.extend_from_slice(&seg_len.to_be_bytes());
+        jpeg.extend_from_slice(b"Exif\0\0");
+        jpeg.extend_from_slice(&tiff);
+        jpeg.extend_from_slice(&[0xFF, 0xDA]);
+
+        assert_eq!(exif_thumbnail_bytes(&jpeg), Some(thumb));
+    }
+
+    #[test]
+    fn exif_thumbnail_absent() {
+        assert_eq!(exif_thumbnail_bytes(b"\xFF\xD8\xFF\xDA"), None);
+        assert_eq!(exif_thumbnail_bytes(b"not a jpeg"), None);
+        assert_eq!(exif_thumbnail_bytes(&[]), None);
     }
 }
