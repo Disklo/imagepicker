@@ -34,6 +34,8 @@ enum Action {
     Right,
     Up,
     Down,
+    PageUp,
+    PageDown,
     Top,
     Bottom,
 }
@@ -82,6 +84,8 @@ impl Default for Config {
         key_map.insert(KeyCode::KeyK, Action::Up);
         key_map.insert(KeyCode::ArrowDown, Action::Down);
         key_map.insert(KeyCode::KeyJ, Action::Down);
+        key_map.insert(KeyCode::PageDown, Action::PageDown);
+        key_map.insert(KeyCode::PageUp, Action::PageUp);
         key_map.insert(KeyCode::Home, Action::Top);
         key_map.insert(KeyCode::KeyG, Action::Bottom);
         key_map.insert(KeyCode::End, Action::Bottom);
@@ -136,6 +140,8 @@ fn parse_key_code(s: &str) -> Option<KeyCode> {
         "up" | "arrowup" => Some(KeyCode::ArrowUp),
         "down" | "arrowdown" => Some(KeyCode::ArrowDown),
         "home" => Some(KeyCode::Home),
+        "pageup" | "pgup" => Some(KeyCode::PageUp),
+        "pagedown" | "pgdn" => Some(KeyCode::PageDown),
         "end" => Some(KeyCode::End),
         "space" => Some(KeyCode::Space),
         "backspace" => Some(KeyCode::Backspace),
@@ -262,6 +268,8 @@ key_up = ArrowUp, k
 key_down = ArrowDown, j
 key_top = Home
 key_bottom = End, g
+key_pageup = PageUp
+key_pagedown = PageDown
 "#;
         if let Err(e) = fs::write(&config_path, default_conf) {
             eprintln!("Failed to write config file to {}: {}", config_path.display(), e);
@@ -399,6 +407,8 @@ fn load_config() -> Config {
                                 "key_down" => Some(Action::Down),
                                 "key_top" => Some(Action::Top),
                                 "key_bottom" => Some(Action::Bottom),
+                                "key_pageup" => Some(Action::PageUp),
+                                "key_pagedown" => Some(Action::PageDown),
                                 _ => None,
                             };
                             
@@ -490,6 +500,14 @@ fn needed_range(total: usize, cols: usize, window_height: u32, scroll_offset_y: 
     let start_row = (first_row - margin).max(0);
     let end_row = (last_row + margin).min(rows - 1);
     (start_row as usize * cols, (((end_row + 1) as usize) * cols).min(total))
+}
+
+fn page_move(selected: usize, len: usize, page_size: usize, down: bool) -> usize {
+    if down {
+        (selected + page_size).min(len - 1)
+    } else {
+        selected.saturating_sub(page_size)
+    }
 }
 
 fn update_needed(scheduler: &LoadScheduler, images: &Mutex<Vec<ImageEntry>>, config: &Config, cols: usize, window_height: u32, scroll_offset_y: i32) {
@@ -1250,6 +1268,8 @@ fn main() {
 
                         if let PhysicalKey::Code(code) = physical_key {
                             if let Some(action) = config.key_map.get(&code) {
+                                let visible_rows = (effective_window_height_for_content / item_full_height).max(1) as usize;
+                                let page_size = visible_rows * cols;
                                 match action {
                                     Action::Quit => {
                                         elwt.exit();
@@ -1296,6 +1316,12 @@ fn main() {
 
                                             selected = selected % cols;
                                         }
+                                    }
+                                    Action::PageDown => {
+                                        selected = page_move(selected, images_len, page_size, true);
+                                    }
+                                    Action::PageUp => {
+                                        selected = page_move(selected, images_len, page_size, false);
                                     }
                                     Action::Top => {
                                         selected = 0;
@@ -1426,7 +1452,6 @@ mod tests {
     #[test]
     fn exif_thumbnail_extracted() {
         let thumb: &[u8] = b"\xFF\xD8fake-thumb-data\xFF\xD9";
-        // TIFF (little-endian): header, empty IFD0, IFD1 with offset/length, thumb at 44.
         let mut tiff = Vec::new();
         tiff.extend_from_slice(b"II");
         tiff.extend_from_slice(&42u16.to_le_bytes());
@@ -1452,6 +1477,24 @@ mod tests {
         jpeg.extend_from_slice(&[0xFF, 0xDA]);
 
         assert_eq!(exif_thumbnail_bytes(&jpeg), Some(thumb));
+    }
+
+    #[test]
+    fn page_move_clamps() {
+        assert_eq!(page_move(0, 100, 30, true), 30);
+        assert_eq!(page_move(90, 100, 30, true), 99);
+        assert_eq!(page_move(99, 100, 30, true), 99);
+        assert_eq!(page_move(50, 100, 30, false), 20);
+        assert_eq!(page_move(10, 100, 30, false), 0);
+        assert_eq!(page_move(0, 1, 30, true), 0);
+    }
+
+    #[test]
+    fn parse_page_keys() {
+        assert_eq!(parse_key_code("PageDown"), Some(KeyCode::PageDown));
+        assert_eq!(parse_key_code("pgdn"), Some(KeyCode::PageDown));
+        assert_eq!(parse_key_code("PageUp"), Some(KeyCode::PageUp));
+        assert_eq!(parse_key_code("pgup"), Some(KeyCode::PageUp));
     }
 
     #[test]
