@@ -20,6 +20,7 @@ use image::imageops::FilterType;
 
 
 const PADDING: u32 = 10;
+const DIVIDER_HEIGHT: i32 = 28;
 
 #[derive(Debug, Clone, Copy)]
 enum UserEvent {
@@ -38,6 +39,7 @@ enum Action {
     PageDown,
     Top,
     Bottom,
+    ToggleFold,
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +63,9 @@ struct Config {
     lazy_loading: bool,
     max_resident_thumbnails: usize,
     use_embedded_thumbnails: bool,
+    directory_dividers: bool,
+    divider_color: u32,
+    divider_text_color: u32,
     sort_order: String,
     sort_direction: String,
     key_map: std::collections::HashMap<KeyCode, Action>,
@@ -89,6 +94,7 @@ impl Default for Config {
         key_map.insert(KeyCode::Home, Action::Top);
         key_map.insert(KeyCode::KeyG, Action::Bottom);
         key_map.insert(KeyCode::End, Action::Bottom);
+        key_map.insert(KeyCode::Tab, Action::ToggleFold);
 
         Self {
             bg_color: 0xE63C3836,
@@ -110,6 +116,9 @@ impl Default for Config {
             lazy_loading: true,
             max_resident_thumbnails: 1024,
             use_embedded_thumbnails: true,
+            directory_dividers: false,
+            divider_color: 0xFF504945,
+            divider_text_color: 0xFFEBDBB2,
             sort_order: "modified".to_string(),
             sort_direction: "asc".to_string(),
             key_map,
@@ -239,6 +248,8 @@ filter_type = lanczos3
 border_width = 2
 scrollbar_width = 10
 scrollbar_thumb_color = BDAE93FF
+divider_color = 504945FF
+divider_text_color = EBDBB2FF
 
 # Caching
 cache_thumbnails = true
@@ -253,6 +264,8 @@ recursive = false
 crop_thumbnails = true
 # Use embedded EXIF thumbnails in JPEGs when available (faster; may be stale after editing the image)
 use_embedded_thumbnails = true
+# Collapsible directory dividers (toggle with key_toggle_fold)
+directory_dividers = false
 # Sort order: name, modified, created
 sort_order = modified
 # Sort direction: asc, desc
@@ -270,6 +283,7 @@ key_top = Home
 key_bottom = End, g
 key_pageup = PageUp
 key_pagedown = PageDown
+key_toggle_fold = Tab
 "#;
         if let Err(e) = fs::write(&config_path, default_conf) {
             eprintln!("Failed to write config file to {}: {}", config_path.display(), e);
@@ -391,6 +405,19 @@ fn load_config() -> Config {
                         "use_embedded_thumbnails" => {
                             config.use_embedded_thumbnails = value.parse().unwrap_or(true);
                         }
+                        "directory_dividers" => {
+                            config.directory_dividers = value.parse().unwrap_or(false);
+                        }
+                        "divider_color" => {
+                            if let Some(color) = parse_hex_color(value) {
+                                config.divider_color = color;
+                            }
+                        }
+                        "divider_text_color" => {
+                            if let Some(color) = parse_hex_color(value) {
+                                config.divider_text_color = color;
+                            }
+                        }
                         "sort_order" => {
                             config.sort_order = value.to_string();
                         }
@@ -409,6 +436,7 @@ fn load_config() -> Config {
                                 "key_bottom" => Some(Action::Bottom),
                                 "key_pageup" => Some(Action::PageUp),
                                 "key_pagedown" => Some(Action::PageDown),
+                                "key_toggle_fold" => Some(Action::ToggleFold),
                                 _ => None,
                             };
                             
@@ -437,6 +465,184 @@ fn load_config() -> Config {
 struct ImageEntry {
     path: PathBuf,
     thumbnail: Option<Arc<Vec<u32>>>,
+}
+
+#[derive(Debug, Clone)]
+struct Group {
+    label: String,
+    start: usize,
+    count: usize,
+}
+
+// Groups paths by parent directory, preserving input order within each group
+// and first-appearance order of the groups. Returns reordered paths + groups.
+fn group_by_directory(paths: Vec<PathBuf>, folder: &Path) -> (Vec<PathBuf>, Vec<Group>) {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut buckets: Vec<Vec<PathBuf>> = Vec::new();
+    for p in paths {
+        let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_else(|| folder.to_path_buf());
+        match dirs.iter().position(|d| *d == dir) {
+            Some(i) => buckets[i].push(p),
+            None => {
+                dirs.push(dir);
+                buckets.push(vec![p]);
+            }
+        }
+    }
+
+    let mut groups = Vec::new();
+    let mut ordered = Vec::new();
+    for (dir, bucket) in dirs.iter().zip(buckets) {
+        let label = match dir.strip_prefix(folder) {
+            Ok(rel) if !rel.as_os_str().is_empty() => rel.to_string_lossy().into_owned(),
+            _ => folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.to_string_lossy().into_owned()),
+        };
+        groups.push(Group { label, start: ordered.len(), count: bucket.len() });
+        ordered.extend(bucket);
+    }
+    (ordered, groups)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CellKind {
+    Divider(usize),
+    Image(usize, usize),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Cell {
+    y: i32,
+    height: i32,
+    kind: CellKind,
+}
+
+fn build_layout(groups: &[Group], collapsed: &[bool], cols: usize, config: &Config) -> Vec<Cell> {
+    let mut cells = Vec::new();
+    let mut y = PADDING as i32;
+    for (gi, group) in groups.iter().enumerate() {
+        cells.push(Cell { y, height: DIVIDER_HEIGHT, kind: CellKind::Divider(gi) });
+        y += DIVIDER_HEIGHT + PADDING as i32;
+        if !collapsed[gi] {
+            let item_h = (config.thumb_height + PADDING) as i32;
+            for i in 0..group.count {
+                cells.push(Cell {
+                    y: y + (i / cols) as i32 * item_h,
+                    height: config.thumb_height as i32,
+                    kind: CellKind::Image(group.start + i, i % cols),
+                });
+            }
+            y += ((group.count + cols - 1) / cols) as i32 * item_h;
+        }
+    }
+    cells
+}
+
+fn group_of(groups: &[Group], idx: usize) -> usize {
+    groups.iter().position(|g| idx >= g.start && idx < g.start + g.count).unwrap_or(0)
+}
+
+fn visible_indices(groups: &[Group], collapsed: &[bool]) -> Vec<usize> {
+    groups.iter().enumerate()
+        .filter(|(gi, _)| !collapsed[*gi])
+        .flat_map(|(_, g)| g.start..g.start + g.count)
+        .collect()
+}
+
+fn step_visible(selected: usize, groups: &[Group], collapsed: &[bool], forward: bool) -> usize {
+    let vis = visible_indices(groups, collapsed);
+    if vis.is_empty() {
+        return selected;
+    }
+    let pos = vis.iter().position(|&i| i == selected).unwrap_or(0);
+    let np = if forward { (pos + 1) % vis.len() } else { (pos + vis.len() - 1) % vis.len() };
+    vis[np]
+}
+
+fn step_row(selected: usize, groups: &[Group], collapsed: &[bool], cols: usize, down: bool) -> usize {
+    if visible_indices(groups, collapsed).is_empty() {
+        return selected;
+    }
+    let gi = group_of(groups, selected);
+    let g = &groups[gi];
+    let off = selected - g.start;
+    let (col, row) = (off % cols, off / cols);
+    let group_rows = (g.count + cols - 1) / cols;
+
+    if down {
+        if row + 1 < group_rows {
+            let t = g.start + (row + 1) * cols + col;
+            return if t < g.start + g.count { t } else { g.start + g.count - 1 };
+        }
+        for step in 1..=groups.len() {
+            let ng = (gi + step) % groups.len();
+            if !collapsed[ng] {
+                let n = &groups[ng];
+                return n.start + col.min(n.count - 1);
+            }
+        }
+        selected
+    } else {
+        if row > 0 {
+            return g.start + (row - 1) * cols + col;
+        }
+        for step in 1..=groups.len() {
+            let pg = (gi + groups.len() - step) % groups.len();
+            if !collapsed[pg] {
+                let p = &groups[pg];
+                let last_row = (p.count - 1) / cols;
+                return (p.start + last_row * cols + col).min(p.start + p.count - 1);
+            }
+        }
+        selected
+    }
+}
+
+fn selection_after_toggle(selected: usize, groups: &[Group], collapsed: &[bool]) -> usize {
+    let vis = visible_indices(groups, collapsed);
+    if vis.contains(&selected) {
+        return selected;
+    }
+    if let Some(&n) = vis.iter().find(|&&i| i > selected) {
+        return n;
+    }
+    if let Some(&p) = vis.iter().rev().find(|&&i| i < selected) {
+        return p;
+    }
+    selected
+}
+
+fn load_divider_font() -> Option<fontdue::Font> {
+    let mut roots = vec![PathBuf::from("/")];
+    if let Some(home) = env::var_os("HOME") {
+        roots.push(PathBuf::from(home));
+    }
+    if let Some(xdg) = env::var_os("XDG_DATA_HOME") {
+        roots.push(PathBuf::from(xdg));
+    }
+    let candidates = [
+        "usr/share/fonts/TTF/DejaVuSans.ttf",
+        "usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "usr/share/fonts/TTF/LiberationSans-Regular.ttf",
+        "usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+        "usr/share/fonts/TTF/NotoSans-Regular.ttf",
+        "usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "fonts/DejaVuSans.ttf",
+        ".fonts/DejaVuSans.ttf",
+        ".local/share/fonts/DejaVuSans.ttf",
+        "share/fonts/TTF/DejaVuSans.ttf",
+    ];
+    for root in &roots {
+        for cand in candidates {
+            if let Ok(bytes) = fs::read(root.join(cand)) {
+                if let Ok(font) = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()) {
+                    return Some(font);
+                }
+            }
+        }
+    }
+    None
 }
 
 struct LoadScheduler {
@@ -510,7 +716,7 @@ fn page_move(selected: usize, len: usize, page_size: usize, down: bool) -> usize
     }
 }
 
-fn update_needed(scheduler: &LoadScheduler, images: &Mutex<Vec<ImageEntry>>, config: &Config, cols: usize, window_height: u32, scroll_offset_y: i32) {
+fn update_needed(scheduler: &LoadScheduler, images: &Mutex<Vec<ImageEntry>>, config: &Config, cols: usize, window_height: u32, scroll_offset_y: i32, groups: &[Group], collapsed: &[bool], selected: usize) {
     if !config.lazy_loading {
         return;
     }
@@ -519,9 +725,24 @@ fn update_needed(scheduler: &LoadScheduler, images: &Mutex<Vec<ImageEntry>>, con
         return;
     }
 
-    let (start_idx, end_idx) = needed_range(total, cols, window_height, scroll_offset_y, config);
-    let needed: Vec<usize> = (start_idx..end_idx).collect();
+    let needed: Vec<usize> = if config.directory_dividers && !groups.is_empty() {
+        let cells = build_layout(groups, collapsed, cols, config);
+        let margin_px = 3 * (config.thumb_height + PADDING) as i32;
+        let view_top = scroll_offset_y + PADDING as i32 - margin_px;
+        let view_bottom = scroll_offset_y + window_height as i32 - PADDING as i32 + margin_px;
+        cells.iter().filter_map(|c| match c.kind {
+            CellKind::Image(idx, _) if c.y < view_bottom && c.y + c.height > view_top => Some(idx),
+            _ => None,
+        }).collect()
+    } else {
+        let (start_idx, end_idx) = needed_range(total, cols, window_height, scroll_offset_y, config);
+        (start_idx..end_idx).collect()
+    };
     let needed_set: HashSet<usize> = needed.iter().copied().collect();
+    let (lo, hi) = match (needed.first(), needed.last()) {
+        (Some(&f), Some(&l)) => (f, l),
+        _ => (selected, selected),
+    };
 
     let loaded: HashSet<usize> = {
         let imgs = images.lock().unwrap();
@@ -530,7 +751,7 @@ fn update_needed(scheduler: &LoadScheduler, images: &Mutex<Vec<ImageEntry>>, con
 
     if loaded.len() > config.max_resident_thumbnails {
         let mut candidates: Vec<usize> = loaded.iter().copied().filter(|i| !needed_set.contains(i)).collect();
-        let distance = |i: usize| if i < start_idx { start_idx - i } else if i >= end_idx { i - end_idx + 1 } else { 0 };
+        let distance = |i: usize| if i < lo { lo - i } else if i > hi { i - hi } else { 0 };
         candidates.sort_by_key(|&i| std::cmp::Reverse(distance(i)));
         let mut count = loaded.len();
         let mut imgs = images.lock().unwrap();
@@ -943,7 +1164,12 @@ fn from_pixel(pixel: Pixel) -> u32 {
     ((pixel.a as u32) << 24) | ((pixel.r as u32) << 16) | ((pixel.g as u32) << 8) | (pixel.b as u32)
 }
 
-fn draw_frame(buffer: &mut [Pixel], stride: u32, width: u32, height: u32, thumbnails: &[Option<Arc<Vec<u32>>>], selected: usize, config: &Config, scroll_offset_y: i32, cols: usize) {
+fn draw_frame(buffer: &mut [Pixel], stride: u32, width: u32, height: u32, thumbnails: &[Option<Arc<Vec<u32>>>], selected: usize, config: &Config, scroll_offset_y: i32, cols: usize, groups: &[Group], collapsed: &[bool], font: Option<&fontdue::Font>) {
+
+    if config.directory_dividers && !groups.is_empty() {
+        draw_frame_dividers(buffer, stride, width, height, thumbnails, selected, config, scroll_offset_y, cols, groups, collapsed, font);
+        return;
+    }
 
     buffer.fill(to_pixel(premultiply(config.bg_color)));
     
@@ -1087,6 +1313,205 @@ fn draw_frame(buffer: &mut [Pixel], stride: u32, width: u32, height: u32, thumbn
     }
 }
 
+fn draw_frame_dividers(buffer: &mut [Pixel], stride: u32, width: u32, height: u32, thumbnails: &[Option<Arc<Vec<u32>>>], selected: usize, config: &Config, scroll_offset_y: i32, cols: usize, groups: &[Group], collapsed: &[bool], font: Option<&fontdue::Font>) {
+    buffer.fill(to_pixel(premultiply(config.bg_color)));
+
+    let cells = build_layout(groups, collapsed, cols, config);
+    let total_content_height = cells.last().map(|c| (c.y + c.height + PADDING as i32) as u32).unwrap_or(PADDING);
+
+    let effective_window_height_for_content = height.saturating_sub(2 * PADDING);
+    let max_scroll = (total_content_height as i32).saturating_sub(effective_window_height_for_content as i32).max(0);
+
+    let available_width = if max_scroll > 0 { width.saturating_sub(config.scrollbar_width) } else { width };
+    let horizontal_gap = (available_width - (cols as u32 * config.thumb_width)) / ((cols + 1) as u32);
+    let total_grid_width = (cols as u32) * config.thumb_width + ((cols as u32).saturating_sub(1)) * horizontal_gap;
+    let content_left = ((available_width.saturating_sub(total_grid_width)) / 2) as i32;
+    let content_top = PADDING as i32;
+    let content_right = content_left + total_grid_width as i32;
+    let content_bottom = height as i32 - PADDING as i32;
+
+    let selected_border = premultiply(config.img_border_color);
+    let unselected_border = premultiply(config.unselected_img_border_color);
+    let divider_bg = to_pixel(premultiply(config.divider_color));
+    let text_pm = premultiply(config.divider_text_color);
+    let text_a = (text_pm >> 24) & 0xFF;
+    let text_r = (text_pm >> 16) & 0xFF;
+    let text_g = (text_pm >> 8) & 0xFF;
+    let text_b = text_pm & 0xFF;
+
+    for cell in &cells {
+        match cell.kind {
+            CellKind::Divider(gi) => {
+                let y0 = cell.y - scroll_offset_y;
+                let rect_y1 = y0.max(content_top);
+                let rect_y2 = (y0 + DIVIDER_HEIGHT).min(content_bottom);
+                let rect_x1 = content_left.max(0);
+                let rect_x2 = content_right.min(width as i32);
+                if rect_y1 >= rect_y2 || rect_x1 >= rect_x2 {
+                    continue;
+                }
+                for y in rect_y1..rect_y2 {
+                    for x in rect_x1..rect_x2 {
+                        buffer[(y as u32 * stride + x as u32) as usize] = divider_bg;
+                    }
+                }
+
+                let plot = |px: i32, py: i32, buffer: &mut [Pixel]| {
+                    if px >= rect_x1 && px < rect_x2 && py >= rect_y1 && py < rect_y2 {
+                        let idx = (py as u32 * stride + px as u32) as usize;
+                        let current = from_pixel(buffer[idx]);
+                        buffer[idx] = to_pixel(alpha_blend(text_pm, current));
+                    }
+                };
+                if collapsed[gi] {
+                    // right-pointing triangle
+                    for dy in -5i32..=5 {
+                        let w = 5 - dy.abs();
+                        for dx in 0..=w {
+                            plot(rect_x1 + 8 + dx, y0 + DIVIDER_HEIGHT / 2 + dy, buffer);
+                        }
+                    }
+                } else {
+                    // down-pointing triangle
+                    for dx in -5i32..=5 {
+                        let h = 5 - dx.abs();
+                        for dy in 0..=h {
+                            plot(rect_x1 + 13 + dx, y0 + 9 + dy, buffer);
+                        }
+                    }
+                }
+
+                if let Some(font) = font {
+                    let font_size = 16.0f32;
+                    let baseline = if let Some(lm) = font.horizontal_line_metrics(font_size) {
+                        y0 + ((DIVIDER_HEIGHT as f32 - (lm.ascent - lm.descent)) / 2.0 + lm.ascent) as i32
+                    } else {
+                        y0 + DIVIDER_HEIGHT / 2 + 5
+                    };
+                    let mut pen_x = (rect_x1 + 24) as f32;
+                    for ch in groups[gi].label.chars() {
+                        if pen_x > (rect_x2 - 4) as f32 {
+                            break;
+                        }
+                        let (m, cov) = font.rasterize(ch, font_size);
+                        let gx = pen_x as i32 + m.xmin;
+                        let gy = baseline - m.ymin - m.height as i32;
+                        for row in 0..m.height as i32 {
+                            for col in 0..m.width as i32 {
+                                let c = cov[row as usize * m.width + col as usize] as u32;
+                                if c == 0 {
+                                    continue;
+                                }
+                                let px = gx + col;
+                                let py = gy + row;
+                                if px < rect_x1 || px >= rect_x2 || py < rect_y1 || py >= rect_y2 {
+                                    continue;
+                                }
+                                let src = ((text_a * c / 255) << 24)
+                                    | (((text_r * c / 255)) << 16)
+                                    | (((text_g * c / 255)) << 8)
+                                    | (text_b * c / 255);
+                                let idx = (py as u32 * stride + px as u32) as usize;
+                                let current = from_pixel(buffer[idx]);
+                                buffer[idx] = to_pixel(alpha_blend(src, current));
+                            }
+                        }
+                        pen_x += m.advance_width;
+                    }
+                }
+            }
+            CellKind::Image(idx, col) => {
+                let img_drawing_x = content_left + col as i32 * (config.thumb_width as i32 + horizontal_gap as i32);
+                let img_drawing_y = cell.y - scroll_offset_y;
+
+                if img_drawing_x + config.thumb_width as i32 <= content_left || img_drawing_x >= content_right ||
+                   img_drawing_y + config.thumb_height as i32 <= content_top || img_drawing_y >= content_bottom {
+                    continue;
+                }
+
+                let clip_thumb_x1 = 0.max(content_left - img_drawing_x);
+                let clip_thumb_y1 = 0.max(content_top - img_drawing_y);
+                let clip_thumb_x2 = (config.thumb_width as i32).min(content_right - img_drawing_x);
+                let clip_thumb_y2 = (config.thumb_height as i32).min(content_bottom - img_drawing_y);
+
+                let screen_draw_start_x = img_drawing_x.max(content_left) as u32;
+                let screen_draw_start_y = img_drawing_y.max(content_top) as u32;
+
+                let border_color = if idx == selected { selected_border } else { unselected_border };
+
+                if (border_color >> 24) & 0xFF > 0 {
+                    let border_full_pixel_width = config.thumb_width + 2 * config.border_width;
+                    let border_full_pixel_height = config.thumb_height + 2 * config.border_width;
+                    let border_draw_top_left_x = img_drawing_x - config.border_width as i32;
+                    let border_draw_top_left_y = img_drawing_y - config.border_width as i32;
+                    let border_clip_x1 = border_draw_top_left_x.max(0);
+                    let border_clip_y1 = border_draw_top_left_y.max(0);
+                    let border_clip_x2 = (border_draw_top_left_x + border_full_pixel_width as i32).min(width as i32);
+                    let border_clip_y2 = (border_draw_top_left_y + border_full_pixel_height as i32).min(height as i32);
+
+                    for by_screen in border_clip_y1..border_clip_y2 {
+                        for bx_screen in border_clip_x1..border_clip_x2 {
+                            let is_horizontal_border = bx_screen < img_drawing_x || bx_screen >= img_drawing_x + config.thumb_width as i32;
+                            let is_vertical_border = by_screen < img_drawing_y || by_screen >= img_drawing_y + config.thumb_height as i32;
+                            if is_horizontal_border || is_vertical_border {
+                                let idx_buffer = (by_screen as u32 * stride + bx_screen as u32) as usize;
+                                let current = from_pixel(buffer[idx_buffer]);
+                                buffer[idx_buffer] = to_pixel(alpha_blend(border_color, current));
+                            }
+                        }
+                    }
+                }
+
+                if let Some(thumbnail) = &thumbnails[idx] {
+                    if clip_thumb_x1 < clip_thumb_x2 && clip_thumb_y1 < clip_thumb_y2 {
+                        for ty_src in clip_thumb_y1..clip_thumb_y2 {
+                            for tx_src in clip_thumb_x1..clip_thumb_x2 {
+                                let screen_x = screen_draw_start_x + (tx_src - clip_thumb_x1) as u32;
+                                let screen_y = screen_draw_start_y + (ty_src - clip_thumb_y1) as u32;
+                                let pixel = thumbnail[((ty_src as u32) * config.thumb_width + (tx_src as u32)) as usize];
+                                let idx_buffer = (screen_y * stride + screen_x) as usize;
+                                let current = from_pixel(buffer[idx_buffer]);
+                                buffer[idx_buffer] = to_pixel(alpha_blend(pixel, current));
+                            }
+                        }
+                    }
+                } else if clip_thumb_x1 < clip_thumb_x2 && clip_thumb_y1 < clip_thumb_y2 {
+                    let placeholder_color = 0xFF333333;
+                    for ty_src in clip_thumb_y1..clip_thumb_y2 {
+                        for tx_src in clip_thumb_x1..clip_thumb_x2 {
+                            let screen_x = screen_draw_start_x + (tx_src - clip_thumb_x1) as u32;
+                            let screen_y = screen_draw_start_y + (ty_src - clip_thumb_y1) as u32;
+                            let idx_buffer = (screen_y * stride + screen_x) as usize;
+                            let current = from_pixel(buffer[idx_buffer]);
+                            buffer[idx_buffer] = to_pixel(alpha_blend(placeholder_color, current));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if max_scroll > 0 {
+        let track_y = PADDING;
+        let track_height = effective_window_height_for_content;
+        let track_x = width - config.scrollbar_width;
+
+        let mut thumb_height = ((effective_window_height_for_content as f64 / total_content_height as f64) * track_height as f64) as u32;
+        thumb_height = thumb_height.max(10);
+
+        let thumb_y = track_y + ((scroll_offset_y as f64 / max_scroll as f64) * (track_height - thumb_height) as f64) as u32;
+        let scrollbar_color = premultiply(config.scrollbar_thumb_color);
+
+        for y in thumb_y..(thumb_y + thumb_height).min(height) {
+            for x in track_x..width {
+                let idx = (y * stride + x) as usize;
+                let current = from_pixel(buffer[idx]);
+                buffer[idx] = to_pixel(alpha_blend(scrollbar_color, current));
+            }
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     
@@ -1111,11 +1536,17 @@ fn main() {
     let config_clone = config.clone();
     
 
-    let image_paths = collect_image_paths(folder, &config);
-    if image_paths.is_empty() {
+    let collected_paths = collect_image_paths(folder, &config);
+    if collected_paths.is_empty() {
         eprintln!("No images found in {}", folder.display());
         std::process::exit(1);
     }
+    let (image_paths, groups) = if config.directory_dividers {
+        group_by_directory(collected_paths, folder)
+    } else {
+        (collected_paths, Vec::new())
+    };
+    let mut collapsed = vec![false; groups.len()];
     
 
     let images = Arc::new(Mutex::new(
@@ -1201,7 +1632,7 @@ fn main() {
         });
     }
     if config.lazy_loading {
-        update_needed(&scheduler, &images, &config, cols, window_height, 0);
+        update_needed(&scheduler, &images, &config, cols, window_height, 0, &groups, &collapsed, 0);
     } else {
         scheduler.set_needed(&(0..paths.len()).collect::<Vec<_>>(), &HashSet::new());
     }
@@ -1226,6 +1657,8 @@ fn main() {
         )
         .unwrap();
     
+    let divider_font = if config.directory_dividers { load_divider_font() } else { None };
+
     let mut selected = 0;
     let mut scroll_offset_y: i32 = 0;
     let selected_path = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -1280,21 +1713,27 @@ fn main() {
                                         elwt.exit();
                                     }
                                     Action::Left => {
-                                        if selected > 0 {
+                                        if config.directory_dividers {
+                                            selected = step_visible(selected, &groups, &collapsed, false);
+                                        } else if selected > 0 {
                                             selected -= 1;
                                         } else {
                                             selected = images_len - 1;
                                         }
                                     }
                                     Action::Right => {
-                                        if selected < images_len - 1 {
+                                        if config.directory_dividers {
+                                            selected = step_visible(selected, &groups, &collapsed, true);
+                                        } else if selected < images_len - 1 {
                                             selected += 1;
                                         } else {
                                             selected = 0;
                                         }
                                     }
                                     Action::Up => {
-                                        if selected >= cols {
+                                        if config.directory_dividers {
+                                            selected = step_row(selected, &groups, &collapsed, cols, false);
+                                        } else if selected >= cols {
                                             selected -= cols;
                                         } else {
 
@@ -1310,7 +1749,9 @@ fn main() {
                                         }
                                     }
                                     Action::Down => {
-                                        if selected + cols < images_len {
+                                        if config.directory_dividers {
+                                            selected = step_row(selected, &groups, &collapsed, cols, true);
+                                        } else if selected + cols < images_len {
                                             selected += cols;
                                         } else {
 
@@ -1318,17 +1759,52 @@ fn main() {
                                         }
                                     }
                                     Action::PageDown => {
-                                        selected = page_move(selected, images_len, page_size, true);
+                                        if config.directory_dividers {
+                                            let vis = visible_indices(&groups, &collapsed);
+                                            if !vis.is_empty() {
+                                                let pos = vis.iter().position(|&i| i == selected).unwrap_or(0);
+                                                selected = vis[page_move(pos, vis.len(), page_size, true)];
+                                            }
+                                        } else {
+                                            selected = page_move(selected, images_len, page_size, true);
+                                        }
                                     }
                                     Action::PageUp => {
-                                        selected = page_move(selected, images_len, page_size, false);
+                                        if config.directory_dividers {
+                                            let vis = visible_indices(&groups, &collapsed);
+                                            if !vis.is_empty() {
+                                                let pos = vis.iter().position(|&i| i == selected).unwrap_or(0);
+                                                selected = vis[page_move(pos, vis.len(), page_size, false)];
+                                            }
+                                        } else {
+                                            selected = page_move(selected, images_len, page_size, false);
+                                        }
                                     }
                                     Action::Top => {
-                                        selected = 0;
+                                        if config.directory_dividers {
+                                            let vis = visible_indices(&groups, &collapsed);
+                                            if let Some(&first) = vis.first() {
+                                                selected = first;
+                                            }
+                                        } else {
+                                            selected = 0;
+                                        }
                                     }
                                     Action::Bottom => {
-                                        if images_len > 0 {
+                                        if config.directory_dividers {
+                                            let vis = visible_indices(&groups, &collapsed);
+                                            if let Some(&last) = vis.last() {
+                                                selected = last;
+                                            }
+                                        } else if images_len > 0 {
                                            selected = images_len - 1;
+                                        }
+                                    }
+                                    Action::ToggleFold => {
+                                        if config.directory_dividers {
+                                            let gi = group_of(&groups, selected);
+                                            collapsed[gi] = !collapsed[gi];
+                                            selected = selection_after_toggle(selected, &groups, &collapsed);
                                         }
                                     }
                                 }
@@ -1336,22 +1812,41 @@ fn main() {
                         }
                         
 
-                        let current_selected_row = (selected / cols) as u32;
-                        let item_full_height = config.thumb_height + PADDING;
-                        
-                        let selected_item_top = (current_selected_row * item_full_height) as i32;
-                        let selected_item_bottom = ((current_selected_row + 1) * item_full_height) as i32;
-                        
                         let effective_height = height.saturating_sub(2 * PADDING) as i32;
-                        
-                        if selected_item_top < scroll_offset_y {
-                            scroll_offset_y = selected_item_top;
-                        } else if selected_item_bottom > scroll_offset_y + effective_height {
-                             scroll_offset_y = selected_item_bottom - effective_height;
-                        }
 
-                         scroll_offset_y = scroll_offset_y.max(0).min(max_scroll_y);
-                         update_needed(&scheduler_clone, &images, &config, cols, height, scroll_offset_y);
+                        if config.directory_dividers {
+                            let cells = build_layout(&groups, &collapsed, cols, &config);
+                            let total_h = cells.last().map(|c| c.y + c.height + PADDING as i32).unwrap_or(PADDING as i32);
+                            let max_scroll = (total_h - effective_height).max(0);
+                            let sel_group = group_of(&groups, selected);
+                            let cell = cells.iter().find(|c| matches!(c.kind, CellKind::Image(i, _) if i == selected))
+                                .or_else(|| cells.iter().find(|c| matches!(c.kind, CellKind::Divider(g) if g == sel_group)));
+                            if let Some(cell) = cell {
+                                let top = cell.y - PADDING as i32;
+                                let bottom = top + cell.height;
+                                if top < scroll_offset_y {
+                                    scroll_offset_y = top;
+                                } else if bottom > scroll_offset_y + effective_height {
+                                    scroll_offset_y = bottom - effective_height;
+                                }
+                            }
+                            scroll_offset_y = scroll_offset_y.max(0).min(max_scroll);
+                        } else {
+                            let current_selected_row = (selected / cols) as u32;
+                            let item_full_height = config.thumb_height + PADDING;
+
+                            let selected_item_top = (current_selected_row * item_full_height) as i32;
+                            let selected_item_bottom = ((current_selected_row + 1) * item_full_height) as i32;
+
+                            if selected_item_top < scroll_offset_y {
+                                scroll_offset_y = selected_item_top;
+                            } else if selected_item_bottom > scroll_offset_y + effective_height {
+                                 scroll_offset_y = selected_item_bottom - effective_height;
+                            }
+
+                             scroll_offset_y = scroll_offset_y.max(0).min(max_scroll_y);
+                        }
+                         update_needed(&scheduler_clone, &images, &config, cols, height, scroll_offset_y, &groups, &collapsed, selected);
                          
                          redraw_requested = true;
                          window_clone.request_redraw();
@@ -1375,7 +1870,7 @@ fn main() {
                     let mut buffer = surface.next_buffer().unwrap();
                     let stride = buffer.byte_stride().get() / 4;
                     let alpha_mode = buffer.alpha_mode();
-                    draw_frame(buffer.pixels(), stride, width, height, &thumbnails, selected, &config, scroll_offset_y, cols);
+                    draw_frame(buffer.pixels(), stride, width, height, &thumbnails, selected, &config, scroll_offset_y, cols, &groups, &collapsed, divider_font.as_ref());
 
                     if alpha_mode == AlphaMode::Opaque {
                         for row in buffer.pixel_rows() {
@@ -1495,6 +1990,50 @@ mod tests {
         assert_eq!(parse_key_code("pgdn"), Some(KeyCode::PageDown));
         assert_eq!(parse_key_code("PageUp"), Some(KeyCode::PageUp));
         assert_eq!(parse_key_code("pgup"), Some(KeyCode::PageUp));
+    }
+
+    #[test]
+    fn group_by_directory_orders_and_labels() {
+        let folder = Path::new("/tmp/x");
+        let paths = ["/tmp/x/a.jpg", "/tmp/x/sub/b.jpg", "/tmp/x/c.jpg", "/tmp/x/sub/d.jpg", "/tmp/x/sub/inner/e.jpg"]
+            .iter().map(PathBuf::from).collect();
+        let (ordered, groups) = group_by_directory(paths, folder);
+        let names: Vec<String> = ordered.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["a.jpg", "c.jpg", "b.jpg", "d.jpg", "e.jpg"]);
+        let labels: Vec<(&str, usize, usize)> = groups.iter().map(|g| (g.label.as_str(), g.start, g.count)).collect();
+        assert_eq!(labels, [("x", 0, 2), ("sub", 2, 2), ("sub/inner", 4, 1)]);
+    }
+
+    #[test]
+    fn build_layout_positions() {
+        let config = Config::default();
+        let groups = vec![
+            Group { label: "a".into(), start: 0, count: 5 },
+            Group { label: "b".into(), start: 5, count: 2 },
+        ];
+        let cells = build_layout(&groups, &[false, true], 2, &config);
+        let ys: Vec<i32> = cells.iter().map(|c| c.y).collect();
+        assert_eq!(ys, [10, 48, 48, 170, 170, 292, 414]);
+        assert!(matches!(cells[6].kind, CellKind::Divider(1)));
+        assert!(matches!(cells[3].kind, CellKind::Image(2, 0)));
+    }
+
+    #[test]
+    fn divider_navigation() {
+        let groups = vec![
+            Group { label: "a".into(), start: 0, count: 5 },
+            Group { label: "b".into(), start: 5, count: 2 },
+        ];
+        let collapsed = [false, true];
+        assert_eq!(visible_indices(&groups, &collapsed), [0, 1, 2, 3, 4]);
+        assert_eq!(step_visible(4, &groups, &collapsed, true), 0);
+        assert_eq!(step_visible(0, &groups, &collapsed, false), 4);
+        assert_eq!(step_row(3, &groups, &collapsed, 2, true), 4);
+        assert_eq!(step_row(4, &groups, &collapsed, 2, true), 0);
+        assert_eq!(step_row(0, &groups, &collapsed, 2, false), 4);
+        assert_eq!(selection_after_toggle(2, &groups, &[true, true]), 2);
+        assert_eq!(selection_after_toggle(2, &groups, &[true, false]), 5);
+        assert_eq!(selection_after_toggle(2, &groups, &[false, true]), 2);
     }
 
     #[test]

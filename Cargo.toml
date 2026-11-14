@@ -7,6 +7,7 @@ edition = "2021"
 winit = { version = "0.30", features = ["wayland"] }
 softbuffer = { git = "https://github.com/rust-windowing/softbuffer", rev = "9a7c9caf4ac29a8ae361d68c9a5babb97e36dc70" }
 image = "0.25"
+fontdue = "0.9"
 
 [[bin]]
 name = "imagepicker"
