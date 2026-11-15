@@ -53,6 +53,7 @@ struct Config {
     max_crop_height: u32,
     window_width: u32,
     window_height: u32,
+    window_decorations: bool,
     filter_type: FilterType,
     border_width: u32,
     scrollbar_width: u32,
@@ -106,6 +107,7 @@ impl Default for Config {
             max_crop_height: MAX_CROP_HEIGHT,
             window_width: 1740,
             window_height: 1000,
+            window_decorations: false,
             filter_type: FilterType::Lanczos3,
             border_width: 2,
             scrollbar_width: 10,
@@ -240,6 +242,7 @@ max_crop_height = 1232
 # Window dimensions
 window_width = 1740
 window_height = 1000
+window_decorations = false
 
 # Scaling filter: nearest, triangle, catmullrom, gaussian, lanczos3
 filter_type = lanczos3
@@ -359,6 +362,9 @@ fn load_config() -> Config {
                             if let Ok(height) = value.parse() {
                                 config.window_height = height;
                             }
+                        }
+                        "window_decorations" => {
+                            config.window_decorations = value.parse().unwrap_or(false);
                         }
                         "filter_type" => {
                             config.filter_type = match value.to_lowercase().as_str() {
@@ -1566,7 +1572,7 @@ fn main() {
                 Window::default_attributes()
                     .with_title("Image Picker")
                     .with_inner_size(winit::dpi::PhysicalSize::new(config.window_width, config.window_height))
-                    .with_decorations(false)
+                    .with_decorations(config.window_decorations)
                     .with_transparent((config.bg_color >> 24) & 0xFF != 0xFF)
                     .with_resizable(false)
                     .with_name("image_picker", "image_picker"),
