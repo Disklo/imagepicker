@@ -8,9 +8,9 @@ use std::thread;
 use std::time::SystemTime;
 
 use winit::{
-    event::{Event, WindowEvent, KeyEvent},
+    event::{Event, MouseButton, MouseScrollDelta, WindowEvent, KeyEvent},
     event_loop::{ControlFlow, EventLoop},
-    window::Window,
+    window::{CursorIcon, Window},
     keyboard::{KeyCode, PhysicalKey},
     platform::wayland::WindowAttributesExtWayland,
 };
@@ -480,8 +480,6 @@ struct Group {
     count: usize,
 }
 
-// Groups paths by parent directory, preserving input order within each group
-// and first-appearance order of the groups. Returns reordered paths + groups.
 fn group_by_directory(paths: Vec<PathBuf>, folder: &Path) -> (Vec<PathBuf>, Vec<Group>) {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut buckets: Vec<Vec<PathBuf>> = Vec::new();
@@ -712,6 +710,113 @@ fn needed_range(total: usize, cols: usize, window_height: u32, scroll_offset_y: 
     let start_row = (first_row - margin).max(0);
     let end_row = (last_row + margin).min(rows - 1);
     (start_row as usize * cols, (((end_row + 1) as usize) * cols).min(total))
+}
+
+fn grid_geometry(width: u32, height: u32, total_content_height: i32, cols: usize, config: &Config) -> (i32, i32, u32) {
+    let effective = height.saturating_sub(2 * PADDING);
+    let max_scroll = (total_content_height - effective as i32).max(0);
+    let available_width = if max_scroll > 0 { width.saturating_sub(config.scrollbar_width) } else { width };
+    let gap = available_width.saturating_sub(cols as u32 * config.thumb_width) / ((cols + 1) as u32);
+    let total_grid_width = (cols as u32) * config.thumb_width + ((cols as u32).saturating_sub(1)) * gap;
+    let left = (available_width.saturating_sub(total_grid_width) / 2) as i32;
+    (left, left + total_grid_width as i32, gap)
+}
+
+fn scrollbar_geometry(width: u32, height: u32, total_content_height: i32, scroll_offset_y: i32, config: &Config) -> Option<(u32, u32, u32, u32)> {
+    let effective = height.saturating_sub(2 * PADDING);
+    let max_scroll = (total_content_height - effective as i32).max(0);
+    if max_scroll == 0 {
+        return None;
+    }
+    let track_h = effective;
+    let thumb_h = (((effective as f64 / total_content_height as f64) * track_h as f64) as u32).max(10);
+    let thumb_y = PADDING + ((scroll_offset_y.max(0) as f64 / max_scroll as f64) * track_h.saturating_sub(thumb_h) as f64) as u32;
+    Some((width.saturating_sub(config.scrollbar_width), track_h, thumb_y, thumb_h))
+}
+
+fn content_total_height(config: &Config, cols: usize, total: usize, groups: &[Group], collapsed: &[bool]) -> i32 {
+    if config.directory_dividers && !groups.is_empty() {
+        build_layout(groups, collapsed, cols, config).last().map(|c| c.y + c.height + PADDING as i32).unwrap_or(PADDING as i32)
+    } else {
+        ((((total + cols - 1) / cols) as u32 * (config.thumb_height + PADDING) + PADDING) as i32).max(PADDING as i32)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HitTest {
+    Image(usize),
+    Divider(usize),
+    Scrollbar,
+    None,
+}
+
+fn hit_test(x: i32, y: i32, width: u32, height: u32, cols: usize, scroll_offset_y: i32, config: &Config, groups: &[Group], collapsed: &[bool], total: usize) -> HitTest {
+    let total_h = content_total_height(config, cols, total, groups, collapsed);
+    if scrollbar_geometry(width, height, total_h, scroll_offset_y, config).is_some() {
+        let eff = height.saturating_sub(2 * PADDING) as i32;
+        if x >= width.saturating_sub(config.scrollbar_width) as i32 && y >= PADDING as i32 && y < PADDING as i32 + eff {
+            return HitTest::Scrollbar;
+        }
+    }
+
+    let (content_left, content_right, gap) = grid_geometry(width, height, total_h, cols, config);
+
+    if config.directory_dividers && !groups.is_empty() {
+        for cell in build_layout(groups, collapsed, cols, config) {
+            let sy = cell.y - scroll_offset_y;
+            match cell.kind {
+                CellKind::Divider(gi) => {
+                    if x >= content_left && x < content_right && y >= sy && y < sy + cell.height {
+                        return HitTest::Divider(gi);
+                    }
+                }
+                CellKind::Image(idx, col) => {
+                    let ix = content_left + col as i32 * (config.thumb_width as i32 + gap as i32);
+                    if x >= ix && x < ix + config.thumb_width as i32 && y >= sy && y < sy + config.thumb_height as i32 {
+                        return HitTest::Image(idx);
+                    }
+                }
+            }
+        }
+        return HitTest::None;
+    }
+
+    if x < content_left || x >= content_right || y < PADDING as i32 || y >= height as i32 - PADDING as i32 {
+        return HitTest::None;
+    }
+    let step_x = (config.thumb_width + gap) as i32;
+    let rel_x = x - content_left;
+    if rel_x % step_x >= config.thumb_width as i32 {
+        return HitTest::None;
+    }
+    let col = (rel_x / step_x) as usize;
+    let item_h = (config.thumb_height + PADDING) as i32;
+    let rel_y = y - PADDING as i32 + scroll_offset_y;
+    if rel_y < 0 || rel_y % item_h >= config.thumb_height as i32 {
+        return HitTest::None;
+    }
+    let idx = (rel_y / item_h) as usize * cols + col;
+    if idx < total { HitTest::Image(idx) } else { HitTest::None }
+}
+
+fn scroll_to_selected_divider(selected: usize, mut scroll_offset_y: i32, height: u32, cols: usize, config: &Config, groups: &[Group], collapsed: &[bool]) -> i32 {
+    let cells = build_layout(groups, collapsed, cols, config);
+    let total_h = cells.last().map(|c| c.y + c.height + PADDING as i32).unwrap_or(PADDING as i32);
+    let eff = height.saturating_sub(2 * PADDING) as i32;
+    let max_scroll = (total_h - eff).max(0);
+    let sel_group = group_of(groups, selected);
+    let cell = cells.iter().find(|c| matches!(c.kind, CellKind::Image(i, _) if i == selected))
+        .or_else(|| cells.iter().find(|c| matches!(c.kind, CellKind::Divider(g) if g == sel_group)));
+    if let Some(cell) = cell {
+        let top = cell.y - PADDING as i32;
+        let bottom = top + cell.height;
+        if top < scroll_offset_y {
+            scroll_offset_y = top;
+        } else if bottom > scroll_offset_y + eff {
+            scroll_offset_y = bottom - eff;
+        }
+    }
+    scroll_offset_y.clamp(0, max_scroll)
 }
 
 fn page_move(selected: usize, len: usize, page_size: usize, down: bool) -> usize {
@@ -1184,19 +1289,8 @@ fn draw_frame(buffer: &mut [Pixel], stride: u32, width: u32, height: u32, thumbn
     let item_full_height = config.thumb_height + PADDING;
     let total_content_height = (rows as u32) * item_full_height + PADDING;
 
-    let effective_window_height_for_content = height.saturating_sub(2 * PADDING);
-    let max_scroll = (total_content_height as i32).saturating_sub(effective_window_height_for_content as i32).max(0);
-
-    let available_width = if max_scroll > 0 { width.saturating_sub(config.scrollbar_width) } else { width };
-
-    let horizontal_gap = (available_width - (cols as u32 * config.thumb_width)) / ((cols + 1) as u32);
-    let inter_horizontal_gap = horizontal_gap;
-
-    let total_grid_width = (cols as u32) * config.thumb_width + ((cols as u32).saturating_sub(1)) * inter_horizontal_gap;
-
-    let content_left = ((available_width.saturating_sub(total_grid_width)) / 2) as i32;
+    let (content_left, content_right, inter_horizontal_gap) = grid_geometry(width, height, total_content_height as i32, cols, config);
     let content_top = PADDING as i32;
-    let content_right = content_left + total_grid_width as i32;
     let content_bottom = height as i32 - PADDING as i32;
 
     let selected_border = premultiply(config.img_border_color);
@@ -1298,18 +1392,10 @@ fn draw_frame(buffer: &mut [Pixel], stride: u32, width: u32, height: u32, thumbn
     }
 
 
-    if max_scroll > 0 {
-        let track_y = PADDING;
-        let track_height = effective_window_height_for_content;
-        let track_x = width - config.scrollbar_width;
-
-        let mut thumb_height = ((effective_window_height_for_content as f64 / total_content_height as f64) * track_height as f64) as u32;
-        thumb_height = thumb_height.max(10);
-
-        let thumb_y = track_y + ((scroll_offset_y as f64 / max_scroll as f64) * (track_height - thumb_height) as f64) as u32;
+    if let Some((track_x, _track_h, thumb_y, thumb_h)) = scrollbar_geometry(width, height, total_content_height as i32, scroll_offset_y, config) {
         let scrollbar_color = premultiply(config.scrollbar_thumb_color);
 
-        for y in thumb_y..(thumb_y + thumb_height).min(height) {
+        for y in thumb_y..(thumb_y + thumb_h).min(height) {
             for x in track_x..width {
                 let idx = (y * stride + x) as usize;
                 let current = from_pixel(buffer[idx]);
@@ -1325,15 +1411,8 @@ fn draw_frame_dividers(buffer: &mut [Pixel], stride: u32, width: u32, height: u3
     let cells = build_layout(groups, collapsed, cols, config);
     let total_content_height = cells.last().map(|c| (c.y + c.height + PADDING as i32) as u32).unwrap_or(PADDING);
 
-    let effective_window_height_for_content = height.saturating_sub(2 * PADDING);
-    let max_scroll = (total_content_height as i32).saturating_sub(effective_window_height_for_content as i32).max(0);
-
-    let available_width = if max_scroll > 0 { width.saturating_sub(config.scrollbar_width) } else { width };
-    let horizontal_gap = (available_width - (cols as u32 * config.thumb_width)) / ((cols + 1) as u32);
-    let total_grid_width = (cols as u32) * config.thumb_width + ((cols as u32).saturating_sub(1)) * horizontal_gap;
-    let content_left = ((available_width.saturating_sub(total_grid_width)) / 2) as i32;
+    let (content_left, content_right, horizontal_gap) = grid_geometry(width, height, total_content_height as i32, cols, config);
     let content_top = PADDING as i32;
-    let content_right = content_left + total_grid_width as i32;
     let content_bottom = height as i32 - PADDING as i32;
 
     let selected_border = premultiply(config.img_border_color);
@@ -1497,18 +1576,10 @@ fn draw_frame_dividers(buffer: &mut [Pixel], stride: u32, width: u32, height: u3
         }
     }
 
-    if max_scroll > 0 {
-        let track_y = PADDING;
-        let track_height = effective_window_height_for_content;
-        let track_x = width - config.scrollbar_width;
-
-        let mut thumb_height = ((effective_window_height_for_content as f64 / total_content_height as f64) * track_height as f64) as u32;
-        thumb_height = thumb_height.max(10);
-
-        let thumb_y = track_y + ((scroll_offset_y as f64 / max_scroll as f64) * (track_height - thumb_height) as f64) as u32;
+    if let Some((track_x, _track_h, thumb_y, thumb_h)) = scrollbar_geometry(width, height, total_content_height as i32, scroll_offset_y, config) {
         let scrollbar_color = premultiply(config.scrollbar_thumb_color);
 
-        for y in thumb_y..(thumb_y + thumb_height).min(height) {
+        for y in thumb_y..(thumb_y + thumb_h).min(height) {
             for x in track_x..width {
                 let idx = (y * stride + x) as usize;
                 let current = from_pixel(buffer[idx]);
@@ -1676,6 +1747,10 @@ fn main() {
     let mut redraw_dirty = false;
     let mut redraw_requested = false;
     let mut last_frame_at: Option<std::time::Instant> = None;
+    let mut mouse_pos: Option<(i32, i32)> = None;
+    let mut scrollbar_drag: Option<i32> = None;
+    let mut wheel_accum: f64 = 0.0;
+    let mut cursor_zone: u8 = 0;
     #[allow(deprecated)]
     event_loop.run(move |event, elwt| {
         match event {
@@ -1821,22 +1896,7 @@ fn main() {
                         let effective_height = height.saturating_sub(2 * PADDING) as i32;
 
                         if config.directory_dividers {
-                            let cells = build_layout(&groups, &collapsed, cols, &config);
-                            let total_h = cells.last().map(|c| c.y + c.height + PADDING as i32).unwrap_or(PADDING as i32);
-                            let max_scroll = (total_h - effective_height).max(0);
-                            let sel_group = group_of(&groups, selected);
-                            let cell = cells.iter().find(|c| matches!(c.kind, CellKind::Image(i, _) if i == selected))
-                                .or_else(|| cells.iter().find(|c| matches!(c.kind, CellKind::Divider(g) if g == sel_group)));
-                            if let Some(cell) = cell {
-                                let top = cell.y - PADDING as i32;
-                                let bottom = top + cell.height;
-                                if top < scroll_offset_y {
-                                    scroll_offset_y = top;
-                                } else if bottom > scroll_offset_y + effective_height {
-                                    scroll_offset_y = bottom - effective_height;
-                                }
-                            }
-                            scroll_offset_y = scroll_offset_y.max(0).min(max_scroll);
+                            scroll_offset_y = scroll_to_selected_divider(selected, scroll_offset_y, height, cols, &config, &groups, &collapsed);
                         } else {
                             let current_selected_row = (selected / cols) as u32;
                             let item_full_height = config.thumb_height + PADDING;
@@ -1856,6 +1916,123 @@ fn main() {
                          
                          redraw_requested = true;
                          window_clone.request_redraw();
+                    }
+                }
+                WindowEvent::MouseWheel { delta, .. } => {
+                    let dy_px = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => -(y as f64) * (config.thumb_height + PADDING) as f64,
+                        MouseScrollDelta::PixelDelta(p) => -p.y,
+                    };
+                    wheel_accum += dy_px;
+                    let step = wheel_accum as i32;
+                    if step != 0 {
+                        wheel_accum -= step as f64;
+                        let size = window_clone.inner_size();
+                        let images_len = images.lock().unwrap().len();
+                        let total_h = content_total_height(&config, cols, images_len, &groups, &collapsed);
+                        let eff = size.height.saturating_sub(2 * PADDING) as i32;
+                        scroll_offset_y = (scroll_offset_y + step).clamp(0, (total_h - eff).max(0));
+                        update_needed(&scheduler_clone, &images, &config, cols, size.height, scroll_offset_y, &groups, &collapsed, selected);
+                        redraw_requested = true;
+                        window_clone.request_redraw();
+                    }
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    let (mx, my) = (position.x as i32, position.y as i32);
+                    mouse_pos = Some((mx, my));
+                    let size = window_clone.inner_size();
+                    let images_len = images.lock().unwrap().len();
+                    if let Some(grab) = scrollbar_drag {
+                        let total_h = content_total_height(&config, cols, images_len, &groups, &collapsed);
+                        if let Some((_, track_h, _, thumb_h)) = scrollbar_geometry(size.width, size.height, total_h, scroll_offset_y, &config) {
+                            let range = track_h.saturating_sub(thumb_h) as f32;
+                            if range > 0.0 {
+                                let eff = size.height.saturating_sub(2 * PADDING) as i32;
+                                let max_scroll = (total_h - eff).max(0) as f32;
+                                let ratio = ((my - PADDING as i32 - grab) as f32 / range).clamp(0.0, 1.0);
+                                scroll_offset_y = (ratio * max_scroll) as i32;
+                            }
+                        }
+                        update_needed(&scheduler_clone, &images, &config, cols, size.height, scroll_offset_y, &groups, &collapsed, selected);
+                        redraw_requested = true;
+                        window_clone.request_redraw();
+                    } else {
+                        let zone = match hit_test(mx, my, size.width, size.height, cols, scroll_offset_y, &config, &groups, &collapsed, images_len) {
+                            HitTest::Image(_) | HitTest::Divider(_) => 1u8,
+                            HitTest::Scrollbar => 2u8,
+                            HitTest::None => 0u8,
+                        };
+                        if zone != cursor_zone {
+                            cursor_zone = zone;
+                            window_clone.set_cursor_icon(match zone {
+                                1 => CursorIcon::Pointer,
+                                2 => CursorIcon::Grabbing,
+                                _ => CursorIcon::Default,
+                            });
+                        }
+                    }
+                }
+                WindowEvent::CursorLeft { .. } => {
+                    mouse_pos = None;
+                    scrollbar_drag = None;
+                    if cursor_zone != 0 {
+                        cursor_zone = 0;
+                        window_clone.set_cursor_icon(CursorIcon::Default);
+                    }
+                }
+                WindowEvent::MouseInput { state: mouse_state, button, .. } => {
+                    if button == MouseButton::Left && mouse_state.is_pressed() {
+                        if let Some((mx, my)) = mouse_pos {
+                            let size = window_clone.inner_size();
+                            let images_len = images.lock().unwrap().len();
+                            match hit_test(mx, my, size.width, size.height, cols, scroll_offset_y, &config, &groups, &collapsed, images_len) {
+                                HitTest::Scrollbar => {
+                                    let total_h = content_total_height(&config, cols, images_len, &groups, &collapsed);
+                                    if let Some((_, track_h, thumb_y, thumb_h)) = scrollbar_geometry(size.width, size.height, total_h, scroll_offset_y, &config) {
+                                        let grab = if my >= thumb_y as i32 && my < (thumb_y + thumb_h) as i32 {
+                                            my - thumb_y as i32
+                                        } else {
+                                            (thumb_h / 2) as i32
+                                        };
+                                        scrollbar_drag = Some(grab);
+                                        cursor_zone = 2;
+                                        window_clone.set_cursor_icon(CursorIcon::Grabbing);
+                                        let range = track_h.saturating_sub(thumb_h) as f32;
+                                        if range > 0.0 {
+                                            let eff = size.height.saturating_sub(2 * PADDING) as i32;
+                                            let max_scroll = (total_h - eff).max(0) as f32;
+                                            let ratio = ((my - PADDING as i32 - grab) as f32 / range).clamp(0.0, 1.0);
+                                            scroll_offset_y = (ratio * max_scroll) as i32;
+                                        }
+                                        update_needed(&scheduler_clone, &images, &config, cols, size.height, scroll_offset_y, &groups, &collapsed, selected);
+                                        redraw_requested = true;
+                                        window_clone.request_redraw();
+                                    }
+                                }
+                                HitTest::Image(idx) => {
+                                    selected = idx;
+                                    let imgs = images.lock().unwrap();
+                                    *selected_path_clone.borrow_mut() = Some(imgs[idx].path.clone());
+                                    elwt.exit();
+                                }
+                                HitTest::Divider(gi) => {
+                                    collapsed[gi] = !collapsed[gi];
+                                    selected = selection_after_toggle(selected, &groups, &collapsed);
+                                    if config.directory_dividers {
+                                        scroll_offset_y = scroll_to_selected_divider(selected, scroll_offset_y, size.height, cols, &config, &groups, &collapsed);
+                                    }
+                                    update_needed(&scheduler_clone, &images, &config, cols, size.height, scroll_offset_y, &groups, &collapsed, selected);
+                                    redraw_requested = true;
+                                    window_clone.request_redraw();
+                                }
+                                HitTest::None => {}
+                            }
+                        }
+                    } else if button == MouseButton::Left {
+                        if scrollbar_drag.take().is_some() {
+                            cursor_zone = 0;
+                            window_clone.set_cursor_icon(CursorIcon::Default);
+                        }
                     }
                 }
                 WindowEvent::RedrawRequested => {
@@ -2040,6 +2217,41 @@ mod tests {
         assert_eq!(selection_after_toggle(2, &groups, &[true, true]), 2);
         assert_eq!(selection_after_toggle(2, &groups, &[true, false]), 5);
         assert_eq!(selection_after_toggle(2, &groups, &[false, true]), 2);
+    }
+
+    #[test]
+    fn hit_test_flat() {
+        let config = Config::default();
+        let (groups, collapsed): (&[Group], &[bool]) = (&[], &[]);
+        assert_eq!(hit_test(50, 15, 640, 480, 3, 0, &config, groups, collapsed, 30), HitTest::Image(0));
+        assert_eq!(hit_test(250, 15, 640, 480, 3, 0, &config, groups, collapsed, 30), HitTest::Image(1));
+        assert_eq!(hit_test(200, 15, 640, 480, 3, 0, &config, groups, collapsed, 30), HitTest::None);
+        assert_eq!(hit_test(50, 125, 640, 480, 3, 0, &config, groups, collapsed, 30), HitTest::None);
+        assert_eq!(hit_test(50, 137, 640, 480, 3, 0, &config, groups, collapsed, 30), HitTest::Image(3));
+        assert_eq!(hit_test(635, 100, 640, 480, 3, 0, &config, groups, collapsed, 30), HitTest::Scrollbar);
+        assert_eq!(hit_test(10, 15, 640, 480, 3, 0, &config, groups, collapsed, 30), HitTest::None);
+    }
+
+    #[test]
+    fn hit_test_dividers() {
+        let mut config = Config::default();
+        config.directory_dividers = true;
+        let groups = vec![
+            Group { label: "a".into(), start: 0, count: 5 },
+            Group { label: "b".into(), start: 5, count: 2 },
+        ];
+        let collapsed = [false, true];
+        assert_eq!(hit_test(120, 20, 640, 480, 2, 0, &config, &groups, &collapsed, 7), HitTest::Divider(0));
+        assert_eq!(hit_test(120, 60, 640, 480, 2, 0, &config, &groups, &collapsed, 7), HitTest::Image(0));
+        assert_eq!(hit_test(120, 430, 640, 480, 2, 0, &config, &groups, &collapsed, 7), HitTest::Divider(1));
+    }
+
+    #[test]
+    fn scrollbar_geometry_values() {
+        let config = Config::default();
+        assert_eq!(scrollbar_geometry(640, 480, 1230, 0, &config), Some((630, 460, 10, 172)));
+        assert_eq!(scrollbar_geometry(640, 480, 1230, 770, &config), Some((630, 460, 298, 172)));
+        assert_eq!(scrollbar_geometry(640, 480, 460, 0, &config), None);
     }
 
     #[test]
