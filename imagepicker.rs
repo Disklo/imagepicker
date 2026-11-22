@@ -1944,7 +1944,7 @@ fn main() {
                 }
                 WindowEvent::CursorMoved { position, .. } => {
                     let (mx, my) = (position.x as i32, position.y as i32);
-                    let moved = mouse_pos != Some((mx, my));
+                    let moved = mouse_pos.is_some_and(|prev| prev != (mx, my));
                     mouse_pos = Some((mx, my));
                     if moved {
                         hover_inhibited_at = None;
@@ -1967,7 +1967,7 @@ fn main() {
                         window_clone.request_redraw();
                     } else {
                         let hit = hit_test(mx, my, size.width, size.height, cols, scroll_offset_y, &config, &groups, &collapsed, images_len);
-                        if hover_inhibited_at.is_none() {
+                        if moved && hover_inhibited_at.is_none() {
                             if let HitTest::Image(idx) = hit {
                                 if idx != selected {
                                     selected = idx;
