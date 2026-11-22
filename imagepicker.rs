@@ -1751,6 +1751,7 @@ fn main() {
     let mut scrollbar_drag: Option<i32> = None;
     let mut wheel_accum: f64 = 0.0;
     let mut cursor_zone: u8 = 0;
+    let mut hover_inhibited_at: Option<(i32, i32)> = None;
     #[allow(deprecated)]
     event_loop.run(move |event, elwt| {
         match event {
@@ -1889,6 +1890,9 @@ fn main() {
                                         }
                                     }
                                 }
+                                if matches!(*action, Action::Left | Action::Right | Action::Up | Action::Down | Action::PageUp | Action::PageDown | Action::Top | Action::Bottom | Action::ToggleFold) {
+                                    hover_inhibited_at = Some(mouse_pos.unwrap_or((-1, -1)));
+                                }
                             }
                         }
                         
@@ -1932,6 +1936,7 @@ fn main() {
                         let total_h = content_total_height(&config, cols, images_len, &groups, &collapsed);
                         let eff = size.height.saturating_sub(2 * PADDING) as i32;
                         scroll_offset_y = (scroll_offset_y + step).clamp(0, (total_h - eff).max(0));
+                        hover_inhibited_at = Some(mouse_pos.unwrap_or((-1, -1)));
                         update_needed(&scheduler_clone, &images, &config, cols, size.height, scroll_offset_y, &groups, &collapsed, selected);
                         redraw_requested = true;
                         window_clone.request_redraw();
@@ -1939,7 +1944,11 @@ fn main() {
                 }
                 WindowEvent::CursorMoved { position, .. } => {
                     let (mx, my) = (position.x as i32, position.y as i32);
+                    let moved = mouse_pos != Some((mx, my));
                     mouse_pos = Some((mx, my));
+                    if moved {
+                        hover_inhibited_at = None;
+                    }
                     let size = window_clone.inner_size();
                     let images_len = images.lock().unwrap().len();
                     if let Some(grab) = scrollbar_drag {
@@ -1957,7 +1966,18 @@ fn main() {
                         redraw_requested = true;
                         window_clone.request_redraw();
                     } else {
-                        let zone = match hit_test(mx, my, size.width, size.height, cols, scroll_offset_y, &config, &groups, &collapsed, images_len) {
+                        let hit = hit_test(mx, my, size.width, size.height, cols, scroll_offset_y, &config, &groups, &collapsed, images_len);
+                        if hover_inhibited_at.is_none() {
+                            if let HitTest::Image(idx) = hit {
+                                if idx != selected {
+                                    selected = idx;
+                                    update_needed(&scheduler_clone, &images, &config, cols, size.height, scroll_offset_y, &groups, &collapsed, selected);
+                                    redraw_requested = true;
+                                    window_clone.request_redraw();
+                                }
+                            }
+                        }
+                        let zone = match hit {
                             HitTest::Image(_) | HitTest::Divider(_) => 1u8,
                             HitTest::Scrollbar => 2u8,
                             HitTest::None => 0u8,
@@ -1974,6 +1994,7 @@ fn main() {
                 }
                 WindowEvent::CursorLeft { .. } => {
                     mouse_pos = None;
+                    hover_inhibited_at = None;
                     scrollbar_drag = None;
                     if cursor_zone != 0 {
                         cursor_zone = 0;
@@ -2030,6 +2051,7 @@ fn main() {
                         }
                     } else if button == MouseButton::Left {
                         if scrollbar_drag.take().is_some() {
+                            hover_inhibited_at = Some(mouse_pos.unwrap_or((-1, -1)));
                             cursor_zone = 0;
                             window_clone.set_cursor_icon(CursorIcon::Default);
                         }
