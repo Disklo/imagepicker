@@ -67,6 +67,7 @@ struct Config {
     directory_dividers: bool,
     divider_color: u32,
     divider_text_color: u32,
+    font_path: String,
     sort_order: String,
     sort_direction: String,
     key_map: std::collections::HashMap<KeyCode, Action>,
@@ -121,6 +122,7 @@ impl Default for Config {
             directory_dividers: false,
             divider_color: 0xFF504945,
             divider_text_color: 0xFFEBDBB2,
+            font_path: String::new(),
             sort_order: "modified".to_string(),
             sort_direction: "asc".to_string(),
             key_map,
@@ -253,6 +255,8 @@ scrollbar_width = 10
 scrollbar_thumb_color = BDAE93FF
 divider_color = 504945FF
 divider_text_color = EBDBB2FF
+# Font file for directory divider labels (empty = auto-detect a system font)
+font_path =
 
 # Caching
 cache_thumbnails = true
@@ -423,6 +427,9 @@ fn load_config() -> Config {
                             if let Some(color) = parse_hex_color(value) {
                                 config.divider_text_color = color;
                             }
+                        }
+                        "font_path" => {
+                            config.font_path = value.into();
                         }
                         "sort_order" => {
                             config.sort_order = value.to_string();
@@ -627,7 +634,18 @@ fn selected_image_index(selected: Selection, groups: &[Group]) -> usize {
     }
 }
 
-fn load_divider_font() -> Option<fontdue::Font> {
+fn load_divider_font(config: &Config) -> Option<fontdue::Font> {
+    if !config.font_path.is_empty() {
+        let path = match config.font_path.strip_prefix("~/") {
+            Some(rest) => env::var_os("HOME").map(|h| Path::new(&h).join(rest)).unwrap_or_else(|| PathBuf::from(&config.font_path)),
+            None => PathBuf::from(&config.font_path),
+        };
+        match fs::read(&path).ok().and_then(|b| fontdue::Font::from_bytes(b, fontdue::FontSettings::default()).ok()) {
+            Some(font) => return Some(font),
+            None => eprintln!("failed to load font {}, falling back to system fonts", path.display()),
+        }
+    }
+
     let mut roots = vec![PathBuf::from("/")];
     if let Some(home) = env::var_os("HOME") {
         roots.push(PathBuf::from(home));
@@ -1760,7 +1778,7 @@ fn main() {
         )
         .unwrap();
     
-    let divider_font = if config.directory_dividers { load_divider_font() } else { None };
+    let divider_font = if config.directory_dividers { load_divider_font(&config) } else { None };
 
     let mut selected = Selection::Image(0);
     let mut scroll_offset_y: i32 = 0;
