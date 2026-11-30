@@ -1795,6 +1795,8 @@ fn main() {
     let mut scrollbar_drag: Option<i32> = None;
     let mut wheel_accum: f64 = 0.0;
     let mut cursor_zone: u8 = 0;
+    let mut press_pos: Option<(i32, i32)> = None;
+    let mut press_handled = false;
     let mut hover_inhibited_at: Option<(i32, i32)> = None;
     #[allow(deprecated)]
     event_loop.run(move |event, elwt| {
@@ -2053,6 +2055,8 @@ fn main() {
                     mouse_pos = None;
                     hover_inhibited_at = None;
                     scrollbar_drag = None;
+                    press_pos = None;
+                    press_handled = false;
                     if cursor_zone != 0 {
                         cursor_zone = 0;
                         window_clone.set_cursor_icon(CursorIcon::Default);
@@ -2060,6 +2064,8 @@ fn main() {
                 }
                 WindowEvent::MouseInput { state: mouse_state, button, .. } => {
                     if button == MouseButton::Left && mouse_state.is_pressed() {
+                        press_pos = mouse_pos;
+                        press_handled = false;
                         if let Some((mx, my)) = mouse_pos {
                             let size = window_clone.inner_size();
                             let images_len = images.lock().unwrap().len();
@@ -2073,6 +2079,7 @@ fn main() {
                                             (thumb_h / 2) as i32
                                         };
                                         scrollbar_drag = Some(grab);
+                                        press_handled = true;
                                         cursor_zone = 2;
                                         window_clone.set_cursor_icon(CursorIcon::Grabbing);
                                         let range = track_h.saturating_sub(thumb_h) as f32;
@@ -2088,12 +2095,14 @@ fn main() {
                                     }
                                 }
                                 HitTest::Image(idx) => {
+                                    press_handled = true;
                                     selected = Selection::Image(idx);
                                     let imgs = images.lock().unwrap();
                                     *selected_path_clone.borrow_mut() = Some(imgs[idx].path.clone());
                                     elwt.exit();
                                 }
                                 HitTest::Divider(gi) => {
+                                    press_handled = true;
                                     collapsed[gi] = !collapsed[gi];
                                     selected = selection_after_toggle(selected, &groups, &collapsed);
                                     if config.directory_dividers {
@@ -2111,7 +2120,37 @@ fn main() {
                             hover_inhibited_at = Some(mouse_pos.unwrap_or((-1, -1)));
                             cursor_zone = 0;
                             window_clone.set_cursor_icon(CursorIcon::Default);
+                        } else if !press_handled {
+                            // Press was consumed elsewhere (e.g. click-to-focus) or arrived
+                            // before any position report: select on release instead.
+                            if let Some((mx, my)) = mouse_pos {
+                                if press_pos.is_none() || press_pos == Some((mx, my)) {
+                                    let size = window_clone.inner_size();
+                                    let images_len = images.lock().unwrap().len();
+                                    match hit_test(mx, my, size.width, size.height, cols, scroll_offset_y, &config, &groups, &collapsed, images_len) {
+                                        HitTest::Image(idx) => {
+                                            selected = Selection::Image(idx);
+                                            let imgs = images.lock().unwrap();
+                                            *selected_path_clone.borrow_mut() = Some(imgs[idx].path.clone());
+                                            elwt.exit();
+                                        }
+                                        HitTest::Divider(gi) => {
+                                            collapsed[gi] = !collapsed[gi];
+                                            selected = selection_after_toggle(selected, &groups, &collapsed);
+                                            if config.directory_dividers {
+                                                scroll_offset_y = scroll_to_selected_divider(selected, scroll_offset_y, size.height, cols, &config, &groups, &collapsed);
+                                            }
+                                            update_needed(&scheduler_clone, &images, &config, cols, size.height, scroll_offset_y, &groups, &collapsed, selected_image_index(selected, &groups));
+                                            redraw_requested = true;
+                                            window_clone.request_redraw();
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
                         }
+                        press_handled = false;
+                        press_pos = None;
                     }
                 }
                 WindowEvent::RedrawRequested => {
