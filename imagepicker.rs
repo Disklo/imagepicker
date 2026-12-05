@@ -2066,10 +2066,17 @@ fn main() {
                     if button == MouseButton::Left && mouse_state.is_pressed() {
                         press_pos = mouse_pos;
                         press_handled = false;
+                        if std::env::var_os("IP_DEBUG").is_some() {
+                            eprintln!("press mouse_pos={mouse_pos:?}");
+                        }
                         if let Some((mx, my)) = mouse_pos {
                             let size = window_clone.inner_size();
                             let images_len = images.lock().unwrap().len();
-                            match hit_test(mx, my, size.width, size.height, cols, scroll_offset_y, &config, &groups, &collapsed, images_len) {
+                            let hit = hit_test(mx, my, size.width, size.height, cols, scroll_offset_y, &config, &groups, &collapsed, images_len);
+                            if std::env::var_os("IP_DEBUG").is_some() {
+                                eprintln!("press at {mx},{my} hit={hit:?} selected={selected:?}");
+                            }
+                            match hit {
                                 HitTest::Scrollbar => {
                                     let total_h = content_total_height(&config, cols, images_len, &groups, &collapsed);
                                     if let Some((_, track_h, thumb_y, thumb_h)) = scrollbar_geometry(size.width, size.height, total_h, scroll_offset_y, &config) {
@@ -2123,6 +2130,9 @@ fn main() {
                         } else if !press_handled {
                             // Press was consumed elsewhere (e.g. click-to-focus) or arrived
                             // before any position report: select on release instead.
+                            if std::env::var_os("IP_DEBUG").is_some() {
+                                eprintln!("release fallback mouse_pos={mouse_pos:?} press_pos={press_pos:?}");
+                            }
                             if let Some((mx, my)) = mouse_pos {
                                 if press_pos.is_none() || press_pos == Some((mx, my)) {
                                     let size = window_clone.inner_size();
@@ -2151,6 +2161,11 @@ fn main() {
                         }
                         press_handled = false;
                         press_pos = None;
+                    }
+                }
+                WindowEvent::Focused(focused) => {
+                    if std::env::var_os("IP_DEBUG").is_some() {
+                        eprintln!("focused={focused}");
                     }
                 }
                 WindowEvent::RedrawRequested => {
