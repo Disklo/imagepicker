@@ -487,6 +487,10 @@ struct Group {
     count: usize,
 }
 
+fn dividers_active(config: &Config, groups: &[Group]) -> bool {
+    config.directory_dividers && groups.len() > 1
+}
+
 fn group_by_directory(paths: Vec<PathBuf>, folder: &Path) -> (Vec<PathBuf>, Vec<Group>) {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut buckets: Vec<Vec<PathBuf>> = Vec::new();
@@ -765,7 +769,7 @@ fn scrollbar_geometry(width: u32, height: u32, total_content_height: i32, scroll
 }
 
 fn content_total_height(config: &Config, cols: usize, total: usize, groups: &[Group], collapsed: &[bool]) -> i32 {
-    if config.directory_dividers && !groups.is_empty() {
+    if dividers_active(config, groups) {
         build_layout(groups, collapsed, cols, config).last().map(|c| c.y + c.height + PADDING as i32).unwrap_or(PADDING as i32)
     } else {
         ((((total + cols - 1) / cols) as u32 * (config.thumb_height + PADDING) + PADDING) as i32).max(PADDING as i32)
@@ -791,7 +795,7 @@ fn hit_test(x: i32, y: i32, width: u32, height: u32, cols: usize, scroll_offset_
 
     let (content_left, content_right, gap) = grid_geometry(width, height, total_h, cols, config);
 
-    if config.directory_dividers && !groups.is_empty() {
+    if dividers_active(config, groups) {
         for cell in build_layout(groups, collapsed, cols, config) {
             let sy = cell.y - scroll_offset_y;
             match cell.kind {
@@ -868,7 +872,7 @@ fn update_needed(scheduler: &LoadScheduler, images: &Mutex<Vec<ImageEntry>>, con
         return;
     }
 
-    let needed: Vec<usize> = if config.directory_dividers && !groups.is_empty() {
+    let needed: Vec<usize> = if dividers_active(config, groups) {
         let cells = build_layout(groups, collapsed, cols, config);
         let margin_px = 3 * (config.thumb_height + PADDING) as i32;
         let view_top = scroll_offset_y + PADDING as i32 - margin_px;
@@ -1309,7 +1313,7 @@ fn from_pixel(pixel: Pixel) -> u32 {
 
 fn draw_frame(buffer: &mut [Pixel], stride: u32, width: u32, height: u32, thumbnails: &[Option<Arc<Vec<u32>>>], selected: Selection, config: &Config, scroll_offset_y: i32, cols: usize, groups: &[Group], collapsed: &[bool], font: Option<&fontdue::Font>) {
 
-    if config.directory_dividers && !groups.is_empty() {
+    if dividers_active(config, groups) {
         draw_frame_dividers(buffer, stride, width, height, thumbnails, selected, config, scroll_offset_y, cols, groups, collapsed, font);
         return;
     }
@@ -1778,7 +1782,8 @@ fn main() {
         )
         .unwrap();
     
-    let divider_font = if config.directory_dividers { load_divider_font(&config) } else { None };
+    let dividers_on = dividers_active(&config, &groups);
+    let divider_font = if dividers_on { load_divider_font(&config) } else { None };
 
     let mut selected = Selection::Image(0);
     let mut scroll_offset_y: i32 = 0;
@@ -1849,21 +1854,21 @@ fn main() {
                                         }
                                     }
                                     Action::Left => {
-                                        if config.directory_dividers {
+                                        if dividers_on {
                                             selected = step_stop(selected, &groups, &collapsed, false);
                                         } else if let Selection::Image(cur) = selected {
                                             selected = Selection::Image(if cur > 0 { cur - 1 } else { images_len - 1 });
                                         }
                                     }
                                     Action::Right => {
-                                        if config.directory_dividers {
+                                        if dividers_on {
                                             selected = step_stop(selected, &groups, &collapsed, true);
                                         } else if let Selection::Image(cur) = selected {
                                             selected = Selection::Image(if cur + 1 < images_len { cur + 1 } else { 0 });
                                         }
                                     }
                                     Action::Up => {
-                                        if config.directory_dividers {
+                                        if dividers_on {
                                             selected = step_stop_row(selected, &groups, &collapsed, cols, false);
                                         } else if let Selection::Image(cur) = selected {
                                             if cur >= cols {
@@ -1880,7 +1885,7 @@ fn main() {
                                         }
                                     }
                                     Action::Down => {
-                                        if config.directory_dividers {
+                                        if dividers_on {
                                             selected = step_stop_row(selected, &groups, &collapsed, cols, true);
                                         } else if let Selection::Image(cur) = selected {
                                             if cur + cols < images_len {
@@ -1891,7 +1896,7 @@ fn main() {
                                         }
                                     }
                                     Action::PageDown => {
-                                        if config.directory_dividers {
+                                        if dividers_on {
                                             let stops = stops_list(&groups, &collapsed);
                                             if !stops.is_empty() {
                                                 let pos = stops.iter().position(|&s| s == selected).unwrap_or(0);
@@ -1902,7 +1907,7 @@ fn main() {
                                         }
                                     }
                                     Action::PageUp => {
-                                        if config.directory_dividers {
+                                        if dividers_on {
                                             let stops = stops_list(&groups, &collapsed);
                                             if !stops.is_empty() {
                                                 let pos = stops.iter().position(|&s| s == selected).unwrap_or(0);
@@ -1913,7 +1918,7 @@ fn main() {
                                         }
                                     }
                                     Action::Top => {
-                                        if config.directory_dividers {
+                                        if dividers_on {
                                             let stops = stops_list(&groups, &collapsed);
                                             if let Some(&first) = stops.first() {
                                                 selected = first;
@@ -1923,7 +1928,7 @@ fn main() {
                                         }
                                     }
                                     Action::Bottom => {
-                                        if config.directory_dividers {
+                                        if dividers_on {
                                             let stops = stops_list(&groups, &collapsed);
                                             if let Some(&last) = stops.last() {
                                                 selected = last;
@@ -1933,7 +1938,7 @@ fn main() {
                                         }
                                     }
                                     Action::ToggleFold => {
-                                        if config.directory_dividers {
+                                        if dividers_on {
                                             let gi = match selected {
                                                 Selection::Image(i) => group_of(&groups, i),
                                                 Selection::Divider(g) => g,
@@ -1952,7 +1957,7 @@ fn main() {
 
                         let effective_height = height.saturating_sub(2 * PADDING) as i32;
 
-                        if config.directory_dividers {
+                        if dividers_on {
                             scroll_offset_y = scroll_to_selected_divider(selected, scroll_offset_y, height, cols, &config, &groups, &collapsed);
                         } else {
                             let selected_idx = selected_image_index(selected, &groups);
@@ -2112,7 +2117,7 @@ fn main() {
                                     press_handled = true;
                                     collapsed[gi] = !collapsed[gi];
                                     selected = selection_after_toggle(selected, &groups, &collapsed);
-                                    if config.directory_dividers {
+                                    if dividers_on {
                                         scroll_offset_y = scroll_to_selected_divider(selected, scroll_offset_y, size.height, cols, &config, &groups, &collapsed);
                                     }
                                     update_needed(&scheduler_clone, &images, &config, cols, size.height, scroll_offset_y, &groups, &collapsed, selected_image_index(selected, &groups));
@@ -2128,8 +2133,6 @@ fn main() {
                             cursor_zone = 0;
                             window_clone.set_cursor_icon(CursorIcon::Default);
                         } else if !press_handled {
-                            // Press was consumed elsewhere (e.g. click-to-focus) or arrived
-                            // before any position report: select on release instead.
                             if std::env::var_os("IP_DEBUG").is_some() {
                                 eprintln!("release fallback mouse_pos={mouse_pos:?} press_pos={press_pos:?}");
                             }
@@ -2147,7 +2150,7 @@ fn main() {
                                         HitTest::Divider(gi) => {
                                             collapsed[gi] = !collapsed[gi];
                                             selected = selection_after_toggle(selected, &groups, &collapsed);
-                                            if config.directory_dividers {
+                                            if dividers_on {
                                                 scroll_offset_y = scroll_to_selected_divider(selected, scroll_offset_y, size.height, cols, &config, &groups, &collapsed);
                                             }
                                             update_needed(&scheduler_clone, &images, &config, cols, size.height, scroll_offset_y, &groups, &collapsed, selected_image_index(selected, &groups));
@@ -2357,6 +2360,21 @@ mod tests {
         assert_eq!(selection_after_toggle(Selection::Image(2), &groups, &[true, true]), Selection::Divider(0));
         assert_eq!(selection_after_toggle(Selection::Divider(1), &groups, &[true, true]), Selection::Divider(1));
         assert_eq!(selection_after_toggle(Selection::Image(2), &groups, &[false, true]), Selection::Image(2));
+    }
+
+    #[test]
+    fn dividers_active_needs_two_groups() {
+        let mut config = Config::default();
+        let one = vec![Group { label: "x".into(), start: 0, count: 3 }];
+        let two = vec![
+            Group { label: "x".into(), start: 0, count: 3 },
+            Group { label: "y".into(), start: 3, count: 2 },
+        ];
+        assert!(!dividers_active(&config, &two));
+        config.directory_dividers = true;
+        assert!(!dividers_active(&config, &[]));
+        assert!(!dividers_active(&config, &one));
+        assert!(dividers_active(&config, &two));
     }
 
     #[test]
