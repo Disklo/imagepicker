@@ -1453,7 +1453,7 @@ fn draw_frame_dividers(buffer: &mut [Pixel], stride: u32, width: u32, height: u3
 
     let selected_border = premultiply(config.img_border_color);
     let unselected_border = premultiply(config.unselected_img_border_color);
-    let divider_bg = to_pixel(premultiply(config.divider_color));
+    let divider_bg = premultiply(config.divider_color);
     let text_pm = premultiply(config.divider_text_color);
     let text_a = (text_pm >> 24) & 0xFF;
     let text_r = (text_pm >> 16) & 0xFF;
@@ -1473,7 +1473,9 @@ fn draw_frame_dividers(buffer: &mut [Pixel], stride: u32, width: u32, height: u3
                 }
                 for y in rect_y1..rect_y2 {
                     for x in rect_x1..rect_x2 {
-                        buffer[(y as u32 * stride + x as u32) as usize] = divider_bg;
+                        let idx = (y as u32 * stride + x as u32) as usize;
+                        let current = from_pixel(buffer[idx]);
+                        buffer[idx] = to_pixel(alpha_blend(divider_bg, current));
                     }
                 }
 
