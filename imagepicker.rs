@@ -119,7 +119,7 @@ impl Default for Config {
             lazy_loading: true,
             max_resident_thumbnails: 1024,
             use_embedded_thumbnails: true,
-            directory_dividers: false,
+            directory_dividers: true,
             divider_color: 0xFF504945,
             divider_text_color: 0xFFEBDBB2,
             font_path: String::new(),
@@ -272,7 +272,7 @@ crop_thumbnails = true
 # Use embedded EXIF thumbnails in JPEGs when available (faster; may be stale after editing the image)
 use_embedded_thumbnails = true
 # Collapsible directory dividers (toggle with key_toggle_fold)
-directory_dividers = false
+directory_dividers = true
 # Sort order: name, modified, created
 sort_order = modified
 # Sort direction: asc, desc
@@ -416,7 +416,7 @@ fn load_config() -> Config {
                             config.use_embedded_thumbnails = value.parse().unwrap_or(true);
                         }
                         "directory_dividers" => {
-                            config.directory_dividers = value.parse().unwrap_or(false);
+                            config.directory_dividers = value.parse().unwrap_or(true);
                         }
                         "divider_color" => {
                             if let Some(color) = parse_hex_color(value) {
@@ -2372,6 +2372,8 @@ mod tests {
             Group { label: "x".into(), start: 0, count: 3 },
             Group { label: "y".into(), start: 3, count: 2 },
         ];
+        assert!(dividers_active(&config, &two));
+        config.directory_dividers = false;
         assert!(!dividers_active(&config, &two));
         config.directory_dividers = true;
         assert!(!dividers_active(&config, &[]));
