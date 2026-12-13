@@ -800,7 +800,9 @@ fn hit_test(x: i32, y: i32, width: u32, height: u32, cols: usize, scroll_offset_
             let sy = cell.y - scroll_offset_y;
             match cell.kind {
                 CellKind::Divider(gi) => {
-                    if x >= content_left && x < content_right && y >= sy && y < sy + cell.height {
+                    let bar_left = content_left - config.border_width as i32;
+                    let bar_right = content_right + config.border_width as i32;
+                    if x >= bar_left && x < bar_right && y >= sy && y < sy + cell.height {
                         return HitTest::Divider(gi);
                     }
                 }
@@ -1466,8 +1468,8 @@ fn draw_frame_dividers(buffer: &mut [Pixel], stride: u32, width: u32, height: u3
                 let y0 = cell.y - scroll_offset_y;
                 let rect_y1 = y0.max(content_top);
                 let rect_y2 = (y0 + DIVIDER_HEIGHT).min(content_bottom);
-                let rect_x1 = content_left.max(0);
-                let rect_x2 = content_right.min(width as i32);
+                let rect_x1 = (content_left - config.border_width as i32).max(0);
+                let rect_x2 = (content_right + config.border_width as i32).min(width as i32);
                 if rect_y1 >= rect_y2 || rect_x1 >= rect_x2 {
                     continue;
                 }
@@ -2406,6 +2408,10 @@ mod tests {
         assert_eq!(hit_test(120, 20, 640, 480, 2, 0, &config, &groups, &collapsed, 7), HitTest::Divider(0));
         assert_eq!(hit_test(120, 60, 640, 480, 2, 0, &config, &groups, &collapsed, 7), HitTest::Image(0));
         assert_eq!(hit_test(120, 430, 640, 480, 2, 0, &config, &groups, &collapsed, 7), HitTest::Divider(1));
+        assert_eq!(hit_test(111, 20, 640, 480, 2, 0, &config, &groups, &collapsed, 7), HitTest::Divider(0));
+        assert_eq!(hit_test(110, 20, 640, 480, 2, 0, &config, &groups, &collapsed, 7), HitTest::None);
+        assert_eq!(hit_test(527, 20, 640, 480, 2, 0, &config, &groups, &collapsed, 7), HitTest::Divider(0));
+        assert_eq!(hit_test(528, 20, 640, 480, 2, 0, &config, &groups, &collapsed, 7), HitTest::None);
     }
 
     #[test]
